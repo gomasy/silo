@@ -40,36 +40,76 @@ else
 	}
 fi
 
+expect_rendered() {
+	local render="$1" expected
+	shift
+	for expected in "$@"; do
+		grep -F -- "${expected}" "${render}" >/dev/null || {
+			echo "${render} is missing: ${expected}" >&2
+			exit 1
+		}
+	done
+}
+
 helm_run lint "${new_chart}"
 helm_run template silo "${new_chart}" \
 	--namespace silo \
 	--set rootUser=silo-admin \
-	--set rootPassword=test-password-123456 >/dev/null
+	--set rootPassword=test-password-123456 >"${work_dir}/default-distributed.yaml"
 helm_run template silo "${new_chart}" \
 	--namespace silo \
 	--set mode=standalone \
 	--set replicas=1 \
 	--set persistence.enabled=false \
 	--set rootUser=silo-admin \
-	--set rootPassword=test-password-123456 >/dev/null
+	--set rootPassword=test-password-123456 >"${work_dir}/default-standalone.yaml"
+if grep -Eq '^[[:space:]]+(liveness|readiness|startup)Probe:' "${work_dir}"/default-*.yaml; then
+	echo "default workload unexpectedly enables a server probe" >&2
+	exit 1
+fi
 
-# Exercise optional templates that the default render leaves dormant.
-helm_run template silo-all "${new_chart}" \
-	--namespace silo \
-	--set rootUser=silo-admin \
-	--set rootPassword=test-password-123456 \
-	--set tls.enabled=true \
-	--set tls.certSecret=silo-tls \
-	--set trustedCertsSecret=silo-trusted-ca \
-	--set ingress.enabled=true \
-	--set consoleIngress.enabled=true \
-	--set networkPolicy.enabled=true \
-	--set podDisruptionBudget.enabled=true \
-	--set metrics.serviceMonitor.enabled=true \
-	--set metrics.serviceMonitor.includeNode=true \
-	--set 'buckets[0].name=chart-test' \
-	--set 'buckets[0].policy=none' \
-	--set 'buckets[0].purge=false' >/dev/null
+# --reuse-values renders new templates with the old release's coalesced defaults.
+# Passing -f old/values.yaml alone would fill missing keys with new defaults.
+cp -R helm/silo "${work_dir}/reuse"
+git show RELEASE.2026-11-12T00-00-00Z:helm/silo/values.yaml >"${work_dir}/reuse/values.yaml"
+
+# Exercise the persisted standalone PVC, optional legacy values, and OIDC in both workloads.
+cp buildscripts/helm-migration-guard/testdata/optional-values.yaml "${work_dir}/optional-values.yaml"
+for mode in standalone distributed; do
+	render="${work_dir}/${mode}.yaml"
+	helm_run template silo-all "${new_chart}" --namespace silo \
+		-f "${output_dir}/optional-values.yaml" --set "mode=${mode}" >"${render}"
+	expect_rendered "${render}" \
+		'createBucket chart-test "none" false "" false' \
+		'startupProbe:' 'livenessProbe:' 'readinessProbe:' \
+		'path: /minio/health/live' \
+		'path: /minio/health/ready' \
+		'scheme: HTTPS' \
+		'periodSeconds: 30' \
+		'failureThreshold: 60' \
+		'name: "chart-oidc"' \
+		'key: "discovery"' \
+		'value: "https://console.example.test/oauth_callback"' \
+		"rootPassword: \"$(printf '%s' 'literal-{{ .Release.Name }}' | base64)\""
+	if grep -F -- 'name: MINIO_BROWSER_REDIRECT_URL' "${render}" >/dev/null; then
+		echo "${mode} sets a browser redirect without a configured URL" >&2
+		exit 1
+	fi
+
+	render="${work_dir}/${mode}-reuse.yaml"
+	helm_run template silo-reuse "${output_dir}/reuse" --is-upgrade \
+		--set "mode=${mode}" --set minioAPIPort=9443 \
+		--set readinessProbe.enabled=true,startupProbe.enabled=true \
+		--set customStartupProbe.tcpSocket.port=9444 >"${render}"
+	expect_rendered "${render}" \
+		'path: /minio/health/ready' 'port: 9443' 'scheme: HTTP' \
+		'periodSeconds: 15' 'failureThreshold: 3' 'timeoutSeconds: 5' \
+		'startupProbe:' 'tcpSocket:' 'port: 9444'
+	if grep -Eq 'livenessProbe:|path: /minio/health/live' "${render}"; then
+		echo "${mode} rendered a disabled or overridden built-in probe" >&2
+		exit 1
+	fi
+done
 
 # Existing values commonly address the historical myminio target. Render the
 # custom-command path explicitly so both the new and compatibility aliases are
@@ -81,15 +121,10 @@ helm_run template silo-custom "${new_chart}" \
 	--set rootPassword=test-password-123456 \
 	--set-string 'customCommands[0].command=admin info myminio' \
 	--show-only templates/configmap.yaml >"${custom_render}"
-for expected in \
+expect_rendered "${custom_render}" \
 	'alias set mysilo' \
 	'alias set myminio' \
-	'runCommand admin info myminio'; do
-	grep -F -- "${expected}" "${custom_render}" >/dev/null || {
-		echo "rendered custom command is missing: ${expected}" >&2
-		exit 1
-	}
-done
+	'runCommand admin info myminio'
 
 old_render="${work_dir}/legacy.yaml"
 new_render="${work_dir}/candidate.yaml"
@@ -131,5 +166,15 @@ if find "${work_dir}" -maxdepth 1 -type f -name 'minio-*.tgz' | grep -q .; then
 	echo "Helm packaging emitted a legacy MinIO chart name" >&2
 	exit 1
 fi
+
+# Render the packaged chart under an alias, with values inherited from its parent.
+cp -R buildscripts/helm-migration-guard/testdata/parent "${work_dir}/parent"
+mkdir "${work_dir}/parent/charts"
+cp "${work_dir}/silo-${chart_version}.tgz" "${work_dir}/parent/charts/"
+helm_run template consumer "${output_dir}/parent" >"${work_dir}/parent.yaml"
+expect_rendered "${work_dir}/parent.yaml" \
+	'name: consumer-objects' \
+	'storageClassName: "site-storage"' \
+	'createBucket consumer-archive "none" false "" false'
 
 echo "Silo Helm lint, render, legacy-upgrade, and package checks passed"

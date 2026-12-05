@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
@@ -770,5 +771,57 @@ func TestCommonParities(t *testing.T) {
 		if match < len(metaArr)-parity {
 			t.Fatalf("Test %d: Expected %d drives with parity=%d, but got %d", idx, len(metaArr)-parity, parity, match)
 		}
+	}
+}
+
+// checkPartsResultDisk returns a programmed CheckParts/VerifyFile result.
+// All other StorageAPI methods are unimplemented and panic if called.
+type checkPartsResultDisk struct {
+	StorageAPI
+	resp *CheckPartsResp
+	err  error
+}
+
+func (d *checkPartsResultDisk) CheckParts(context.Context, string, string, FileInfo) (*CheckPartsResp, error) {
+	return d.resp, d.err
+}
+
+func (d *checkPartsResultDisk) VerifyFile(context.Context, string, string, FileInfo) (*CheckPartsResp, error) {
+	return d.resp, d.err
+}
+
+// A drive whose CheckParts/VerifyFile returns no error but also no (or a
+// short) per-part result, e.g. a remote stream that ended without a response,
+// must be reported as unreachable instead of crashing the heal.
+func TestCheckObjectWithAllPartsMissingResult(t *testing.T) {
+	for _, scanMode := range []madmin.HealScanMode{madmin.HealNormalScan, madmin.HealDeepScan} {
+		t.Run(fmt.Sprintf("scanMode=%d", scanMode), func(t *testing.T) {
+			meta := nativeAuditMetadata()
+			full := &CheckPartsResp{Results: []int{checkPartSuccess, checkPartSuccess}}
+			mixed := &CheckPartsResp{Results: []int{checkPartSuccess, checkPartFileNotFound}}
+			disks := []StorageAPI{
+				&checkPartsResultDisk{resp: nil},                                               // (nil, nil)
+				&checkPartsResultDisk{resp: &CheckPartsResp{Results: []int{checkPartSuccess}}}, // short result
+				&checkPartsResultDisk{resp: mixed},
+				&checkPartsResultDisk{resp: full},
+			}
+			errs := make([]error, len(disks))
+
+			byDisk, byPart := checkObjectWithAllParts(t.Context(), disks, meta, errs, meta[0],
+				false, "bucket", "object", scanMode)
+
+			unavailable := []int{checkPartDiskNotFound, checkPartDiskNotFound}
+			wantDisks := map[int][]int{0: unavailable, 1: unavailable, 2: mixed.Results, 3: full.Results}
+			if !reflect.DeepEqual(byDisk, wantDisks) {
+				t.Errorf("results by disk: got %v, want %v", byDisk, wantDisks)
+			}
+			wantParts := map[int][]int{
+				0: {checkPartDiskNotFound, checkPartDiskNotFound, checkPartSuccess, checkPartSuccess},
+				1: {checkPartDiskNotFound, checkPartDiskNotFound, checkPartFileNotFound, checkPartSuccess},
+			}
+			if !reflect.DeepEqual(byPart, wantParts) {
+				t.Errorf("results by part: got %v, want %v", byPart, wantParts)
+			}
+		})
 	}
 }

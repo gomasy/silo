@@ -25,7 +25,6 @@ import (
 	"net/textproto"
 	"regexp"
 	"strings"
-	"sync/atomic"
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
@@ -83,33 +82,6 @@ var supportedHeaders = []string{
 	xhttp.AmzStorageClass,
 	xhttp.AmzObjectTagging,
 	"expires",
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart",
-	"X-Minio-Replication-Actual-Object-Size",
-	ReplicationSsecChecksumHeader,
-	// Add more supported headers here.
-}
-
-// mapping of internal headers to allowed replication headers
-var validSSEReplicationHeaders = map[string]string{
-	"X-Minio-Internal-Server-Side-Encryption-Sealed-Key":     "X-Minio-Replication-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm": "X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Internal-Server-Side-Encryption-Iv":             "X-Minio-Replication-Server-Side-Encryption-Iv",
-	"X-Minio-Internal-Encrypted-Multipart":                   "X-Minio-Replication-Encrypted-Multipart",
-	"X-Minio-Internal-Actual-Object-Size":                    "X-Minio-Replication-Actual-Object-Size",
-	// Add more supported headers here.
-}
-
-// mapping of replication headers to internal headers
-var replicationToInternalHeaders = map[string]string{
-	"X-Minio-Replication-Server-Side-Encryption-Sealed-Key":     "X-Minio-Internal-Server-Side-Encryption-Sealed-Key",
-	"X-Minio-Replication-Server-Side-Encryption-Seal-Algorithm": "X-Minio-Internal-Server-Side-Encryption-Seal-Algorithm",
-	"X-Minio-Replication-Server-Side-Encryption-Iv":             "X-Minio-Internal-Server-Side-Encryption-Iv",
-	"X-Minio-Replication-Encrypted-Multipart":                   "X-Minio-Internal-Encrypted-Multipart",
-	"X-Minio-Replication-Actual-Object-Size":                    "X-Minio-Internal-Actual-Object-Size",
-	ReplicationSsecChecksumHeader:                               ReplicationSsecChecksumHeader,
 	// Add more supported headers here.
 }
 
@@ -370,7 +342,11 @@ func trimAwsChunkedContentEncoding(contentEnc string) (trimmedContentEnc string)
 	}
 	var newEncs []string
 	for enc := range strings.SplitSeq(contentEnc, ",") {
-		if enc != streamingContentEncoding {
+		// Content-Encoding is a comma separated list with optional
+		// whitespace around each coding, and coding names are
+		// case-insensitive, e.g. "gzip, aws-chunked".
+		enc = strings.TrimSpace(enc)
+		if !strings.EqualFold(enc, streamingContentEncoding) {
 			newEncs = append(newEncs, enc)
 		}
 	}
@@ -506,7 +482,7 @@ func errorResponseHandler(w http.ResponseWriter, r *http.Request) {
 		}, r.URL)
 	default:
 		defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-		defer atomic.AddUint64(&globalHTTPStats.rejectedRequestsInvalid, 1)
+		defer globalHTTPStats.rejectedRequestsInvalid.Add(1)
 
 		// When we are not running in S3 Express mode, generate appropriate error
 		// for x-amz-write-offset HEADER specified.

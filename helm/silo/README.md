@@ -7,12 +7,12 @@ The chart and server are licensed under AGPL-3.0-or-later.
 ## Prerequisites
 
 - Kubernetes 1.19 or later
-- Helm 3
+- Helm 3 or 4
 - A PersistentVolume provisioner unless `persistence.enabled=false`
 
 ## Install
 
-From this repository:
+From the source checkout:
 
 ```bash
 helm install silo ./helm/silo \
@@ -20,6 +20,9 @@ helm install silo ./helm/silo \
   --set rootUser=silo-admin \
   --set rootPassword='replace-with-a-long-random-secret'
 ```
+
+For a version published on GHCR, use `oci://ghcr.io/pgsty/charts/silo` in
+place of `./helm/silo` and pass `--version <chart-version>`.
 
 For a disposable standalone installation:
 
@@ -122,8 +125,12 @@ When upgrading an existing Silo release to `RELEASE.2026-11-12T00-00-00Z` (chart
 
 ## Persistence and TLS
 
-The default PersistentVolumeClaim mounts at `/export`. Use an existing claim
-with:
+The default PersistentVolumeClaim mounts at `/export`. New claims use
+`persistence.storageClass` or inherit `global.storageClass` from a parent chart.
+Helm preserves the existing storage class during a connected upgrade when only
+the parent supplies a default.
+
+Use an existing claim with:
 
 ```bash
 helm install silo ./helm/silo --set persistence.existingClaim=PVC_NAME
@@ -139,7 +146,48 @@ helm upgrade --install silo ./helm/silo \
 
 Additional trusted CAs can be supplied through `trustedCertsSecret`.
 
+## Kubernetes health probes
+
+Enable each probe independently for the server container in either mode.
+
+```yaml
+startupProbe:
+  enabled: true
+livenessProbe:
+  enabled: true
+readinessProbe:
+  enabled: true
+```
+
+| Probe | Pod endpoint | Default action after consecutive failures |
+| --- | --- | --- |
+| Startup | `/minio/health/live` | Restart after 60 checks at 5-second intervals. The first success releases the liveness and readiness checks. |
+| Liveness | `/minio/health/live` | Restart after 3 checks at 30-second intervals. A saturated request queue can fail this check. |
+| Readiness | `/minio/health/ready` | Stop routing new Service traffic to the Pod after 3 checks at 15-second intervals. Resume traffic on recovery. |
+
+Enable startup alongside liveness when a cold start may exceed the liveness
+failure window. Built-in probes use `minioAPIPort` and switch to HTTPS with
+`tls.enabled`.
+Kubelet skips certificate verification for HTTPS probes. Readiness includes
+configured KMS and etcd checks. Both endpoints can succeed while storage or IAM
+is loading. The distributed headless Service publishes peer addresses during
+bootstrap. Use cluster quorum checks for monitoring and a signed S3 write and
+readback when an application needs to verify object access.
+[Health check guide](https://silo.pgsty.com/operations/monitoring/healthcheck-probe/)
+
+All three probes default to disabled, including on upgrades with `--reuse-values`
+from charts that predate these settings. A chart version change updates the
+Pod template checksums for the ConfigMap and Secret by default and can trigger
+a rollout even with all probes disabled. Set timing fields on each probe, for
+example `--set startupProbe.failureThreshold=120` for a ten-minute startup budget.
+A nonempty `customStartupProbe`, `customLivenessProbe`, or `customReadinessProbe`
+supplies the complete Kubernetes probe even when its built-in is disabled.
+Custom probe fields are passed through literally.
+
 ## Existing Secrets and post-install resources
+
+The chart treats `rootUser` and `rootPassword` as literal values. A parent chart
+can opt into evaluating both as Helm templates with `tplRootCredentials: true`.
 
 Set `existingSecret` to a Secret containing `rootUser` and `rootPassword`.
 Buckets, users, policies, service accounts, and custom commands can be created

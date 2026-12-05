@@ -1766,6 +1766,11 @@ func (s *xlStorage) ReadVersion(ctx context.Context, origvolume, volume, path, v
 				dataPath := pathJoin(volumeDir, path, fi.DataDir, fmt.Sprintf("part.%d", fi.Parts[0].Number))
 				fi.Data, err = s.readAllData(ctx, volume, volumeDir, dataPath)
 				if err != nil {
+					if opts.Healing && errors.Is(err, errFileNotFound) {
+						// Keep the drive's version metadata visible to heal;
+						// part checks record the missing shard separately.
+						return fi, nil
+					}
 					return FileInfo{}, err
 				}
 			}
@@ -2412,10 +2417,10 @@ func (s *xlStorage) CheckParts(ctx context.Context, volume string, path string, 
 		return nil, err
 	}
 
-	// Already-persisted metadata can carry this even though the boundary now
-	// refuses it, so the check belongs here too, not only at the wire edge.
-	if fi.HasNegativePartSize() {
-		return nil, errFileCorrupt
+	// Validate erasure parameters and part sizes locally as well as at the
+	// RPC boundary so corrupt metadata cannot degrade ShardFileSize() to 0.
+	if err := guardErasureParams(fi); err != nil {
+		return nil, err
 	}
 
 	resp := CheckPartsResp{
@@ -3142,10 +3147,8 @@ func (s *xlStorage) VerifyFile(ctx context.Context, volume, path string, fi File
 		}
 	}
 
-	// See CheckParts: metadata already on disk can carry this even though the
-	// boundary now refuses it.
-	if fi.HasNegativePartSize() {
-		return nil, errFileCorrupt
+	if err := guardErasureParams(fi); err != nil {
+		return nil, err
 	}
 
 	resp := CheckPartsResp{
@@ -3366,7 +3369,7 @@ func (s *xlStorage) CleanAbandonedData(ctx context.Context, volume string, path 
 		newBuf, err := xl.AppendTo(metaDataPoolGet())
 		if err == nil {
 			defer metaDataPoolPut(newBuf)
-			return s.WriteAll(ctx, volume, pathJoin(path, xlStorageFormatFile), buf)
+			return s.WriteAll(ctx, volume, pathJoin(path, xlStorageFormatFile), newBuf)
 		}
 	}
 	return nil
