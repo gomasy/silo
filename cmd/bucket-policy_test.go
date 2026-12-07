@@ -132,12 +132,17 @@ func TestGetConditionValuesRejectsClientSuppliedServerKeys(t *testing.T) {
 func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 	for name, source := range clientSuppliedConditionKeys {
 		t.Run(name, func(t *testing.T) {
-			fromHeader := condValuesForRequest(t, "http://minio.local/bkt/obj",
-				map[string]string{name: "HEADER"})
+			hdr := map[string]string{name: "HEADER"}
+			var queryHdr map[string]string
+			if name == condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name() {
+				hdr[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionKMS
+				queryHdr = map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionKMS}
+			}
+			fromHeader := condValuesForRequest(t, "http://minio.local/bkt/obj", hdr)
 			fromQuery := condValuesForRequest(t,
-				"http://minio.local/bkt/obj?"+url.Values{name: {"QUERY"}}.Encode(), nil)
+				"http://minio.local/bkt/obj?"+url.Values{name: {"QUERY"}}.Encode(), queryHdr)
 			fromCanonicalQuery := condValuesForRequest(t,
-				"http://minio.local/bkt/obj?"+url.Values{http.CanonicalHeaderKey(name): {"QUERY"}}.Encode(), nil)
+				"http://minio.local/bkt/obj?"+url.Values{http.CanonicalHeaderKey(name): {"QUERY"}}.Encode(), queryHdr)
 			if got, want := slices.Contains(resolvedConditionValues(fromHeader, name), "HEADER"), source&conditionValueFromHeader != 0; got != want {
 				t.Errorf("header accepted=%v, want %v: %v", got, want, fromHeader)
 			}
@@ -217,6 +222,83 @@ func TestGetConditionValuesSSEFields(t *testing.T) {
 				t.Errorf("SSE key = %q, %v; want %q", got, err, tc.wantKey)
 			}
 		})
+	}
+
+	// Non-KMS algorithms (including AES256 or absent SSE header) and raw HTTP
+	// headers accompanying signed POST forms must never populate the KMS key ID
+	// condition.
+	for _, tc := range []struct {
+		name     string
+		fromForm bool
+		algo     string
+	}{
+		{"put aes256 with kms key header", false, xhttp.AmzEncryptionAES},
+		{"put no sse algo with kms key header", false, ""},
+		{"put unsupported algo with kms key header", false, "aws:kms:dsse"},
+		{"post aes256 form with kms key field and raw header", true, xhttp.AmzEncryptionAES},
+		{"post no sse algo form with kms key field", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://silo.local/reports/daily.csv", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := r.Header
+			if tc.fromForm {
+				r.Method = http.MethodPost
+				r.Header.Set("Content-Type", "multipart/form-data")
+				r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+				r.Header.Set(xhttp.AmzServerSideEncryptionKmsID, "forged-header-key")
+				fields = make(http.Header)
+			}
+			if tc.algo != "" {
+				fields.Set(xhttp.AmzServerSideEncryption, tc.algo)
+			}
+			fields.Set(xhttp.AmzServerSideEncryptionKmsID, "spoofed-key")
+			cred := auth.Credentials{AccessKey: "writer"}
+			var values map[string][]string
+			if tc.fromForm {
+				values = getRequestConditionValues(r, "", cred, "", nil, fields)
+			} else {
+				values = getConditionValues(r, "", cred)
+			}
+			if got := resolvedConditionValues(values, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name()); len(got) != 0 {
+				t.Fatalf("unexpected KMS key ID condition values %q for algo %q", got, tc.algo)
+			}
+		})
+	}
+
+	t.Run("post form binds sse-c customer algorithm and ignores raw header", func(t *testing.T) {
+		r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://silo.local/reports", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", "multipart/form-data")
+		r.Header.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
+		cred := auth.Credentials{AccessKey: "writer"}
+
+		// Plaintext form must not inherit forged raw HTTP SSE-C algorithm header.
+		plainVals := getRequestConditionValues(r, "", cred, "", nil, make(http.Header))
+		if got := resolvedConditionValues(plainVals, condition.S3XAmzServerSideEncryptionCustomerAlgorithm.Name()); len(got) != 0 {
+			t.Fatalf("forged raw header leaked SSE-C algorithm condition %q", got)
+		}
+
+		// Signed form with SSE-C algorithm field must populate the condition key.
+		ssecForm := make(http.Header)
+		ssecForm.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
+		ssecVals := getRequestConditionValues(r, "", cred, "", nil, ssecForm)
+		if got := resolvedConditionValues(ssecVals, condition.S3XAmzServerSideEncryptionCustomerAlgorithm.Name()); !slices.Equal(got, []string{xhttp.AmzEncryptionAES}) {
+			t.Fatalf("form SSE-C algorithm condition = %q, want [%q]", got, xhttp.AmzEncryptionAES)
+		}
+	})
+}
+
+func TestParseBucketPolicyStrictRejectsAmbiguousWildcardResources(t *testing.T) {
+	for _, field := range []string{"Resource", "NotResource"} {
+		doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":["*"]},"Action":["s3:GetObject"],"` + field + `":["?*"]}]}`
+		if _, err := parseBucketPolicyStrictBytes([]byte(doc), "reports"); err == nil {
+			t.Fatalf("expected strict bucket policy validation to reject ?* in %s", field)
+		}
 	}
 }
 

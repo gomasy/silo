@@ -341,7 +341,11 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	// The source check keeps headers and query parameters in their actual roles;
 	// isInternalConditionKey keeps both apart from server-derived values.
 	for key, values := range cloneHeader {
-		if strings.EqualFold(key, xhttp.AmzObjectTagging) || strings.EqualFold(key, xhttp.AmzStorageClass) {
+		if strings.EqualFold(key, xhttp.AmzObjectTagging) ||
+			strings.EqualFold(key, xhttp.AmzStorageClass) ||
+			strings.EqualFold(key, xhttp.AmzServerSideEncryption) ||
+			strings.EqualFold(key, xhttp.AmzServerSideEncryptionKmsID) ||
+			strings.EqualFold(key, xhttp.AmzServerSideEncryptionCustomerAlgorithm) {
 			continue
 		}
 		if !acceptsConditionValueSource(key, conditionValueFromHeader) {
@@ -423,7 +427,13 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		}
 	}
 	setEncryptionField(xhttp.AmzServerSideEncryption, condition.S3XAmzServerSideEncryption)
-	setEncryptionField(xhttp.AmzServerSideEncryptionKmsID, condition.S3XAmzServerSideEncryptionAwsKmsKeyID)
+	setEncryptionField(xhttp.AmzServerSideEncryptionCustomerAlgorithm, condition.S3XAmzServerSideEncryptionCustomerAlgorithm)
+	if encryptionFields.Get(xhttp.AmzServerSideEncryption) == xhttp.AmzEncryptionKMS {
+		setEncryptionField(xhttp.AmzServerSideEncryptionKmsID, condition.S3XAmzServerSideEncryptionAwsKmsKeyID)
+	} else {
+		delete(args, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name())
+		delete(args, xhttp.AmzServerSideEncryptionKmsID)
+	}
 	return args
 }
 

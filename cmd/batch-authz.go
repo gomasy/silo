@@ -530,7 +530,7 @@ func (p batchJobPrincipal) authorizeArgs(args policy.Args, req *batchAuthzReques
 	if sessionDenies() {
 		return denied
 	}
-	ownerDerived := (p.temp || p.service) && p.parentUser == globalActiveCred.AccessKey
+	ownerDerived := (p.temp || p.service) && p.parentUser != "" && p.parentUser == globalActiveCred.AccessKey
 	if !ownerDerived {
 		if p.service {
 			args.AccountName = p.parentUser
@@ -645,7 +645,7 @@ func (sys *IAMSys) batchLocalPolicies(ctx context.Context, p batchJobPrincipal, 
 		return nil, nil, nil
 	}
 	derived := p.temp || p.service
-	ownerDerived := derived && p.parentUser == globalActiveCred.AccessKey
+	ownerDerived := derived && p.parentUser != "" && p.parentUser == globalActiveCred.AccessKey
 	if withMapped && p.typ != batchSubmitterRoot && !ownerDerived {
 		targetName := p.accessKey
 		if derived {
@@ -815,7 +815,7 @@ func batchStatementMayApply(st policy.Statement, args policy.Args) bool {
 	}
 	for _, resources := range []policy.ResourceSet{st.Resources, st.NotResources} {
 		for r := range resources {
-			if r.Type != policy.ResourceARNS3 && r.Type != policy.ResourceARNAll {
+			if r.Type != policy.ResourceARNS3 && (r.Type != policy.ResourceARNAll || r.Pattern != "*") {
 				return true
 			}
 		}

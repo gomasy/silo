@@ -1023,7 +1023,7 @@ func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object 
 		// The lookup found this object in the pool. Unless the drives now
 		// rule out a copy, it is not absent: a configuration reader would
 		// start again from defaults.
-		if isMeta && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
+		if isMeta && (gr == nil || !gr.ObjInfo.DeleteMarker) && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) && !ev.provesAbsence() {
 			err = metaAbsenceUnproven(bucket, object)
 		}
 		return nil, err
@@ -1348,9 +1348,57 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 	return oi, err
 }
 
-func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string) error {
+func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, objectPrefix bool) error {
+	if objectPrefix && isMinioMetaBucketName(bucket) {
+		return z.deleteMetaPrefixObject(ctx, bucket, prefix)
+	}
 	for _, pool := range z.serverPools {
-		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{DeletePrefix: true}); err != nil {
+		if _, err := pool.DeleteObject(ctx, bucket, prefix, ObjectOptions{
+			DeletePrefix:       true,
+			DeletePrefixObject: objectPrefix,
+			NoLock:             true,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteMetaPrefixObject removes an exact configuration key across pools. Every
+// pool without the served copy must reach write quorum before the served copy
+// is deleted, so offline drives can neither keep read quorum for an older
+// revision nor resurrect a deleted key on reconnect. The caller holds the
+// object lock.
+func (z *erasureServerPools) deleteMetaPrefixObject(ctx context.Context, bucket, object string) error {
+	object = encodeDirObject(object)
+	infos, errs := z.poolLookups(ctx, bucket, object, ObjectOptions{})
+	var copies []PoolObjInfo
+	var absent []int
+	for i, err := range errs {
+		switch {
+		case poolCopy(infos[i], err):
+			copies = append(copies, PoolObjInfo{Index: i, ObjInfo: infos[i]})
+		case isErrObjectNotFound(err) || isErrVersionNotFound(err):
+			absent = append(absent, i)
+		case isErrReadQuorum(err):
+			return toObjectErr(errErasureWriteQuorum, bucket, object)
+		default:
+			return err
+		}
+	}
+	sortPoolCopies(copies)
+	delOpts := ObjectOptions{
+		DeletePrefix:       true,
+		DeletePrefixObject: true,
+		NoLock:             true,
+	}
+	for _, p := range absent {
+		if _, err := z.serverPools[p].DeleteObject(ctx, bucket, object, delOpts); err != nil {
+			return err
+		}
+	}
+	for i := len(copies) - 1; i >= 0; i-- {
+		if _, err := z.serverPools[copies[i].Index].DeleteObject(ctx, bucket, object, delOpts); err != nil {
 			return err
 		}
 	}
@@ -1432,7 +1480,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 	}
 
 	if opts.DeletePrefix {
-		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object)
+		return ObjectInfo{}, z.deletePrefix(ctx, bucket, object, opts.DeletePrefixObject)
 	}
 
 	if opts.DataMovement {
@@ -2927,12 +2975,20 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 	parentCtx := ctx
 	ctx, cancelCause := context.WithCancelCause(ctx)
 	var entries []chan metaCacheEntry
+	metaWalk := bucket == minioMetaBucket
 
 	for poolIdx, erasureSet := range z.serverPools {
 		for setIdx, set := range erasureSet.sets {
 			listOut := make(chan metaCacheEntry, 1)
 			entries = append(entries, listOut)
 			disks, infos, _ := set.getOnlineDisksWithHealingAndInfo(true)
+			metaQuorum := (set.setDriveCount + 1) / 2
+			if metaWalk && len(disks) < metaQuorum {
+				err := fmt.Errorf("Walk: set %d pool %d: %w", setIdx, poolIdx, metaAbsenceUnproven(bucket, prefix))
+				cancelCause(err)
+				xioutil.SafeClose(results)
+				return err
+			}
 			if len(disks) == 0 {
 				xioutil.SafeClose(results)
 				err := fmt.Errorf("Walk: no online disks found in (set:%d pool:%d) %w", setIdx, poolIdx, errErasureReadQuorum)
@@ -2953,6 +3009,11 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 				}
 
 				askDisks := getListQuorum(opts.AskDisks, set.setDriveCount)
+				if metaWalk {
+					// A disk sampled for ordinary S3 listing cannot establish
+					// the absence of configuration written at MaxParity.
+					askDisks = len(disks)
+				}
 				if askDisks == -1 {
 					newDisks := getQuorumDisks(disks, infos, (len(disks)+1)/2)
 					if newDisks != nil {
@@ -2986,8 +3047,12 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 					requestedVersions = 1
 				}
 
-				// However many we ask, versions must exist on ~50%
+				// User buckets use the requested sample. Metadata inventories
+				// require a quorum of the configured set even in degraded mode.
 				listingQuorum := (askDisks + 1) / 2
+				if metaWalk {
+					listingQuorum = metaQuorum
+				}
 
 				// How to resolve partial results.
 				resolver := metadataResolutionParams{
@@ -3013,9 +3078,19 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 					forwardTo:      opts.Marker,
 					perDiskLimit:   opts.Limit,
 					minDisks:       listingQuorum,
+					verifyWalk:     metaWalk,
 					reportNotFound: false,
 					agreed:         send,
 					partial: func(entries metaCacheEntries, errs []error) {
+						if metaWalk {
+							entry, err := entries.resolveMetaWalk(errs, set.setDriveCount, &resolver)
+							if err != nil {
+								cancelCause(err)
+							} else if entry != nil {
+								send(*entry)
+							}
+							return
+						}
 						entry := set.resolveListEntry(entries, errs, &resolver)
 						if entry != nil {
 							send(*entry)
@@ -3025,7 +3100,7 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 				}
 
 				if err := listPathRaw(ctx, lopts); err != nil {
-					cancelCause(fmt.Errorf("listPathRaw returned %w: opts(%#v)", err, lopts))
+					cancelCause(fmt.Errorf("walk set %d pool %d: %w", setIdx, poolIdx, err))
 					return
 				}
 			}()
@@ -3048,10 +3123,8 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 			}
 		}
 		defer func() {
-			select {
-			case <-ctx.Done():
-				sendErr(ctx.Err())
-			default:
+			if err := context.Cause(ctx); err != nil {
+				sendErr(err)
 			}
 			xioutil.SafeClose(results)
 			cancelCause(nil)
@@ -3111,6 +3184,9 @@ func (z *erasureServerPools) Walk(ctx context.Context, bucket, prefix string, re
 			}
 		}
 		if err := <-errCh; err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				err = cause
+			}
 			sendErr(err)
 		}
 	}()

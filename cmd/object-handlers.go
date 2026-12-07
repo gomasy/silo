@@ -1494,6 +1494,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// ciphertext a second time and store an unreadable object (#158).
 	remoteCallRequired := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
 
+	// Evaluate deferred source/destination authorization against the client's
+	// request headers before destination bucket encryption defaults mutate r.Header.
+	authReq := r.Clone(ctx)
+
 	// Apply the destination bucket's default encryption only when this
 	// deployment writes the destination. For a remote destination the proxy
 	// has no authority over that bucket's defaults: applying its own here
@@ -1538,7 +1542,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	checkCopyPrecondFn := func(o ObjectInfo) bool {
 		storedSrcTags = &o.UserTags
 		if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
-			return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, o.UserTags)
+			return authorizeVersionedRequestWithExistingTags(ctx, authReq, policy.GetObjectAction, vid, o.UserTags)
 		}); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return true
@@ -1597,11 +1601,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		var s3Error APIErrorCode
 		if storedSrcTags != nil {
 			s3Error = withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
-				return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, *storedSrcTags)
+				return authorizeVersionedRequestWithExistingTags(ctx, authReq, policy.GetObjectAction, vid, *storedSrcTags)
 			})
 		} else {
 			s3Error = withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
-				return authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectAction, vid, err)
+				return authorizeVersionedRequestWithUnreadTags(ctx, authReq, policy.GetObjectAction, vid, err)
 			})
 		}
 		if s3Error != ErrNone {
@@ -1627,7 +1631,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	srcInfo := gr.ObjInfo
 	if storedSrcTags == nil {
 		if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
-			return authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, vid, srcInfo.UserTags)
+			return authorizeVersionedRequestWithExistingTags(ctx, authReq, policy.GetObjectAction, vid, srcInfo.UserTags)
 		}); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return
@@ -1636,7 +1640,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
 		copiedTags := srcInfo.UserTags
 		if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
-			return authorizeRequestWithTags(ctx, r, policy.PutObjectAction, "", &copiedTags)
+			return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &copiedTags)
 		}); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return
@@ -1745,6 +1749,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	isSourceEncrypted := sseCopyC || sseCopyS3 || sseCopyKMS
 	isTargetEncrypted := sseC || sseS3 || sseKMS
 
+	if sseC && (sseS3 || sseKMS) {
+		writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
+		return
+	}
 	if sseC {
 		newKey, err = ParseSSECustomerRequest(r)
 		if err != nil {
@@ -1755,6 +1763,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	if crypto.S3KMS.IsRequested(r.Header) {
 		newKeyID, kmsCtx, err = crypto.S3KMS.ParseHTTP(r.Header)
 		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+	} else if sseS3 {
+		if err = crypto.S3.ParseHTTP(r.Header); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
@@ -2022,7 +2035,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		finalDstTags := srcInfo.UserDefined[xhttp.AmzObjectTagging]
 		if finalDstTags != srcInfo.UserTags {
 			if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
-				return authorizeRequestWithTags(ctx, r, policy.PutObjectAction, "", &finalDstTags)
+				return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &finalDstTags)
 			}); s3Error != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 				return
@@ -2482,6 +2495,10 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	// source seal. Its bytes must be stored verbatim: default encryption would
 	// overwrite the SSE-C IV and compression would invalidate the ciphertext.
 	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)
+	if crypto.SSECopy.IsRequested(r.Header) {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
+		return
+	}
 
 	if !rawSSECReplica {
 		// Check if bucket encryption is enabled
@@ -2634,11 +2651,6 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	// header that would normally reach it: a trusted peer that sends an
 	// explicit public SSE header alongside a source seal must not re-encrypt.
 	if !rawSSECReplica && crypto.Requested(r.Header) {
-		if crypto.SSECopy.IsRequested(r.Header) {
-			writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
-			return
-		}
-
 		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
 			return
@@ -2870,6 +2882,26 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
+	// Snapshot the client's original request headers for per-entry authorization
+	// before applying bucket default encryption to the storage template.
+	authRequestBase := r.Clone(ctx)
+	authRequestBase.Trailer = nil
+
+	// These headers apply to the whole archive, including an empty archive.
+	// An invalid request must fail before any individually skippable writes.
+	switch {
+	case crypto.SSECopy.IsRequested(r.Header):
+		err = errInvalidEncryptionParameters
+	case crypto.SSEC.IsRequested(r.Header):
+		_, err = ParseSSECustomerRequest(r)
+	case crypto.S3.IsRequested(r.Header):
+		err = crypto.S3.ParseHTTP(r.Header)
+	}
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
 	// Check if bucket encryption is enabled
 	sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
 	sseConfig.Apply(r.Header, sse.ApplyOptions{
@@ -2889,8 +2921,8 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	trustedReqParams := extractReqParams(trustedRequest)
 	cleanReqParams := extractReqParams(cleanRequest)
 
-	retPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, policy.PutObjectRetentionAction)
-	holdPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, r, policy.PutObjectLegalHoldAction)
+	retPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authRequestBase, policy.PutObjectRetentionAction)
+	holdPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authRequestBase, policy.PutObjectLegalHoldAction)
 
 	getObjectInfo := objectAPI.GetObjectInfo
 
@@ -2918,7 +2950,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
 		size := info.Size()
-		entryAuthReq := entryRequestBase.Clone(ctx)
+		entryAuthReq := authRequestBase.Clone(ctx)
 		entryS3Err := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectAction, nil, tarCred, tarOwner)
 		if entryS3Err != ErrNone {
 			setTarS3Err(entryS3Err)
@@ -2929,12 +2961,13 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			setTarS3Err(trustErr)
 			return errors.New(errorCodes.ToAPIErr(trustErr).Code)
 		}
+		entryStorageReq := entryRequestBase.Clone(ctx)
 		entryCtx := cleanRequestCtx
-		entryReq := cloneRequestWithoutReplicationHeaders(cleanRequestCtx, entryAuthReq)
+		entryReq := cloneRequestWithoutReplicationHeaders(cleanRequestCtx, entryStorageReq)
 		reqParams := cleanReqParams
 		if entryTrusted {
 			entryCtx = trustedRequestCtx
-			entryReq = entryAuthReq.WithContext(trustedRequestCtx)
+			entryReq = entryStorageReq.WithContext(trustedRequestCtx)
 			reqParams = trustedReqParams
 		}
 		metadata := map[string]string{
@@ -3049,10 +3082,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 		var objectEncryptionKey crypto.ObjectKey
 		if crypto.Requested(entryReq.Header) {
-			if crypto.SSECopy.IsRequested(entryReq.Header) {
-				return errInvalidEncryptionParameters
-			}
-
 			reader, objectEncryptionKey, err = EncryptRequest(hashReader, entryReq, bucket, object, metadata)
 			if err != nil {
 				return err
