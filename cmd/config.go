@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"sort"
 	"strings"
@@ -29,6 +30,8 @@ import (
 	jsoniter "github.com/json-iterator/go"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/config"
+	xldap "github.com/minio/minio/internal/config/identity/ldap"
+	"github.com/minio/minio/internal/config/identity/openid"
 	"github.com/minio/minio/internal/kms"
 )
 
@@ -129,7 +132,88 @@ func saveServerConfigHistory(ctx context.Context, objAPI ObjectLayer, kv []byte)
 	return saveConfig(ctx, objAPI, historyFile, kv)
 }
 
-func saveServerConfig(ctx context.Context, objAPI ObjectLayer, cfg any) error {
+// Read the short-lived development format. Released SILO versions only
+// recognize an explicit proxy list in identity_ldap.
+const ldapProxyStorage = "silo_identity_ldap"
+
+// Copy only the maps whose entries may change. The live config can share
+// KVS backing arrays with the registered defaults.
+func serverConfigForStorage(cfg config.Config) config.Config {
+	disk := maps.Clone(cfg)
+	for _, subSys := range []string{config.IdentityLDAPSubSys, config.IdentityOpenIDSubSys} {
+		if targets, ok := cfg[subSys]; ok {
+			disk[subSys] = maps.Clone(targets)
+		}
+	}
+	omitEmptyConfigDefaults(disk)
+	return disk
+}
+
+// Older MinIO readers reject these keys even when the provider is disabled.
+// Only omit unique, empty defaults. Removing the first occurrence of a
+// duplicate could expose a shadowed value.
+func omitEmptyConfigDefaults(disk config.Config) bool {
+	omit := func(targets map[string]config.KVS, target, key string) bool {
+		kvs := targets[target]
+		if v, ok := kvs.Lookup(key); !ok || v != "" {
+			return false
+		}
+		kvs = kvs.Clone()
+		kvs.Delete(key)
+		if _, duplicate := kvs.Lookup(key); duplicate {
+			return false
+		}
+		targets[target] = kvs
+		return true
+	}
+
+	changed := omit(disk[config.IdentityLDAPSubSys], config.Default, xldap.STSTrustedProxies)
+	if changed {
+		// Never retain a second copy that could outlive an explicit reset.
+		delete(disk, ldapProxyStorage)
+	}
+	targets := disk[config.IdentityOpenIDSubSys]
+	for _, key := range []string{openid.UserIDClaim, openid.UserReadableClaim} {
+		if omit(targets, config.Default, key) {
+			changed = true
+		}
+		// Config.Merge can fill missing named keys from the configured
+		// default target. Keep explicit blanks if that key remains there.
+		if _, present := targets[config.Default].Lookup(key); present {
+			continue
+		}
+		for target := range targets {
+			if omit(targets, target, key) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// Read the extension only alongside its LDAP configuration. An inline
+// value from an earlier SILO takes precedence, including an explicit reset.
+func restoreLDAPProxySetting(cfg config.Config) bool {
+	ext := cfg[ldapProxyStorage]
+	delete(cfg, ldapProxyStorage)
+	proxies := ext[config.Default]
+	ldap := cfg[config.IdentityLDAPSubSys]
+	kvs, ok := ldap[config.Default]
+	if !ok || len(ext) != 1 || len(proxies) != 1 || proxies[0].Key != xldap.STSTrustedProxies {
+		return false
+	}
+	if _, present := kvs.Lookup(xldap.STSTrustedProxies); !present {
+		ldap[config.Default] = append(kvs, proxies[0])
+		return true
+	}
+	return false
+}
+
+func saveServerConfig(ctx context.Context, objAPI ObjectLayer, cfg config.Config) error {
+	return writeServerConfig(ctx, objAPI, serverConfigForStorage(cfg), ObjectOptions{MaxParity: true})
+}
+
+func writeServerConfig(ctx context.Context, objAPI ObjectLayer, cfg config.Config, opts ObjectOptions) error {
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -144,7 +228,7 @@ func saveServerConfig(ctx context.Context, objAPI ObjectLayer, cfg any) error {
 			return err
 		}
 	}
-	return saveConfig(ctx, objAPI, configFile, data)
+	return saveConfigWithOpts(ctx, objAPI, configFile, data, opts)
 }
 
 // data is optional. If nil it will be loaded from backend.
@@ -173,6 +257,8 @@ func readServerConfig(ctx context.Context, objAPI ObjectLayer, data []byte) (con
 	if err := json.Unmarshal(data, &srvCfg); err != nil {
 		return nil, err
 	}
+
+	restoreLDAPProxySetting(srvCfg)
 
 	// Add any missing entries
 	return srvCfg.Merge(), nil

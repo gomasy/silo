@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,21 +35,40 @@ import (
 	"github.com/minio/minio/internal/auth"
 )
 
-// Whitelist resource list that will be used in query string for signature-V2 calculation.
-//
-// This list should be kept alphabetically sorted, do not hastily edit.
+// resourceList defines the canonical order of SigV2 subresources.
+// Keep it sorted and include the subresources used by registerAPIRouter
+// for both header-signed and presigned requests. Preserve list-type as
+// an ordinary listing option for compatibility with legacy SigV2 clients.
 var resourceList = []string{
+	"accelerate",
 	"acl",
+	"analytics",
+	"attributes",
 	"cors",
 	"delete",
 	"encryption",
+	"events",
+	"intelligent-tiering",
+	"inventory",
+	"lambdaArn",
 	"legal-hold",
 	"lifecycle",
 	"location",
 	"logging",
+	"metadata",
+	"metrics",
 	"notification",
+	"object-lock",
+	"ownershipControls",
 	"partNumber",
 	"policy",
+	"policyStatus",
+	"publicAccessBlock",
+	"replication",
+	"replication-check",
+	"replication-metrics",
+	"replication-reset",
+	"replication-reset-status",
 	"requestPayment",
 	"response-cache-control",
 	"response-content-disposition",
@@ -56,6 +76,7 @@ var resourceList = []string{
 	"response-content-language",
 	"response-content-type",
 	"response-expires",
+	"restore",
 	"retention",
 	"select",
 	"select-type",
@@ -92,18 +113,22 @@ func doesPolicySignatureV2Match(formValues http.Header) (auth.Credentials, APIEr
 	return cred, ErrNone
 }
 
-// Escape encodedQuery string into unescaped list of query params, returns error
-// if any while unescaping the values.
-func unescapeQueries(encodedQuery string) (unescapedQueries []string, err error) {
-	for query := range strings.SplitSeq(encodedQuery, "&") {
-		var unescapedQuery string
-		unescapedQuery, err = url.QueryUnescape(query)
-		if err != nil {
-			return nil, err
-		}
-		unescapedQueries = append(unescapedQueries, unescapedQuery)
+// parseV2Query uses the same query parsing rules as getRequestAuthType.
+func parseV2Query(rawQuery string) (url.Values, error) {
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, err
 	}
-	return unescapedQueries, nil
+
+	// V2 writes decoded subresource values without escaping the '&' separator.
+	for _, key := range resourceList {
+		for _, value := range query[key] {
+			if strings.Contains(value, "&") {
+				return nil, fmt.Errorf("invalid '&' in V2 subresource %s", key)
+			}
+		}
+	}
+	return query, nil
 }
 
 // doesPresignV2SignatureMatch - Verify query headers with presigned signature
@@ -111,47 +136,16 @@ func unescapeQueries(encodedQuery string) (unescapedQueries []string, err error)
 //
 // returns ErrNone if matches. S3 errors otherwise.
 func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
-	// r.RequestURI will have raw encoded URI as sent by the client.
-	tokens := strings.SplitN(r.RequestURI, "?", 2)
-	encodedResource := tokens[0]
-	encodedQuery := ""
-	if len(tokens) == 2 {
-		encodedQuery = tokens[1]
-	}
-
-	var (
-		filteredQueries []string
-		gotSignature    string
-		expires         string
-		accessKey       string
-		err             error
-	)
-
-	var unescapedQueries []string
-	unescapedQueries, err = unescapeQueries(encodedQuery)
+	query, err := parseV2Query(r.URL.RawQuery)
 	if err != nil {
 		return ErrInvalidQueryParams
 	}
 
-	// Extract the necessary values from presigned query, construct a list of new filtered queries.
-	for _, query := range unescapedQueries {
-		keyval := strings.SplitN(query, "=", 2)
-		if len(keyval) != 2 {
-			return ErrInvalidQueryParams
-		}
-		switch keyval[0] {
-		case xhttp.AmzAccessKeyID:
-			accessKey = keyval[1]
-		case xhttp.AmzSignatureV2:
-			gotSignature = keyval[1]
-		case xhttp.Expires:
-			expires = keyval[1]
-		default:
-			filteredQueries = append(filteredQueries, query)
-		}
-	}
+	// Use the first value, consistent with getReqAccessKeyV2 and r.Form.Get.
+	accessKey := query.Get(xhttp.AmzAccessKeyID)
+	gotSignature := query.Get(xhttp.AmzSignatureV2)
+	expires := query.Get(xhttp.Expires)
 
-	// Invalid values returns error.
 	if accessKey == "" || gotSignature == "" || expires == "" {
 		return ErrInvalidQueryParams
 	}
@@ -172,14 +166,18 @@ func doesPresignV2SignatureMatch(r *http.Request) APIErrorCode {
 		return ErrExpiredPresignRequest
 	}
 
-	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
+	encodedResource, _, _ := strings.Cut(r.RequestURI, "?")
+	encodedResource, err = getResource(encodedResource, getHost(r), globalDomainNames)
 	if err != nil {
 		return ErrInvalidRequest
 	}
 
-	expectedSignature := preSignatureV2(cred, r.Method, encodedResource, strings.Join(filteredQueries, "&"), r.Header, expires)
+	expectedSignature := preSignatureV2(cred, r.Method, encodedResource, query, r.Header, expires)
 	if !compareSignatureV2(gotSignature, expectedSignature) {
 		return ErrSignatureDoesNotMatch
+	}
+	if code := checkRequestFieldsV2(r.Header, query); code != ErrNone {
+		return code
 	}
 
 	r.Form.Del(xhttp.Expires)
@@ -255,20 +253,13 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 		return apiError
 	}
 
-	// r.RequestURI will have raw encoded URI as sent by the client.
-	tokens := strings.SplitN(r.RequestURI, "?", 2)
-	encodedResource := tokens[0]
-	encodedQuery := ""
-	if len(tokens) == 2 {
-		encodedQuery = tokens[1]
-	}
-
-	unescapedQueries, err := unescapeQueries(encodedQuery)
+	query, err := parseV2Query(r.URL.RawQuery)
 	if err != nil {
 		return ErrInvalidQueryParams
 	}
 
-	encodedResource, err = getResource(encodedResource, r.Host, globalDomainNames)
+	encodedResource, _, _ := strings.Cut(r.RequestURI, "?")
+	encodedResource, err = getResource(encodedResource, getHost(r), globalDomainNames)
 	if err != nil {
 		return ErrInvalidRequest
 	}
@@ -278,11 +269,32 @@ func doesSignV2Match(r *http.Request) APIErrorCode {
 		return ErrSignatureDoesNotMatch
 	}
 	v2Auth = v2Auth[len(prefix):]
-	expectedAuth := signatureV2(cred, r.Method, encodedResource, strings.Join(unescapedQueries, "&"), r.Header)
+	expectedAuth := signatureV2(cred, r.Method, encodedResource, query, r.Header)
 	if !compareSignatureV2(v2Auth, expectedAuth) {
 		return ErrSignatureDoesNotMatch
 	}
-	return ErrNone
+	return checkRequestFieldsV2(r.Header, query)
+}
+
+func checkRequestFieldsV2(headers http.Header, query url.Values) APIErrorCode {
+	// SigV2 cannot sign the force-delete header. Clients using it must include
+	// it in the signed headers of a SigV4 request.
+	if _, present := headers[http.CanonicalHeaderKey(xhttp.MinIOForceDelete)]; present {
+		return ErrUnsignedHeaders
+	}
+
+	// extractMetadataFromReq also reads these fields from the query, but
+	// SigV2 signs them only as headers. Allow exact repeats of those headers.
+	for key, values := range query {
+		if !stringsHasPrefixFold(key, "x-amz-meta-") &&
+			!equals(key, xhttp.ContentType, xhttp.AmzStorageClass, xhttp.AmzObjectTagging) {
+			continue
+		}
+		if !slices.Equal(values, headers.Values(key)) {
+			return ErrSignatureDoesNotMatch
+		}
+	}
+	return checkSingleValueHeaders(headers)
 }
 
 func calculateSignatureV2(stringToSign string, secret string) string {
@@ -292,14 +304,14 @@ func calculateSignatureV2(stringToSign string, secret string) string {
 }
 
 // Return signature-v2 for the presigned request.
-func preSignatureV2(cred auth.Credentials, method string, encodedResource string, encodedQuery string, headers http.Header, expires string) string {
-	stringToSign := getStringToSignV2(method, encodedResource, encodedQuery, headers, expires)
+func preSignatureV2(cred auth.Credentials, method, encodedResource string, query url.Values, headers http.Header, expires string) string {
+	stringToSign := getStringToSignV2(method, encodedResource, query, headers, expires)
 	return calculateSignatureV2(stringToSign, cred.SecretKey)
 }
 
 // Return the signature v2 of a given request.
-func signatureV2(cred auth.Credentials, method string, encodedResource string, encodedQuery string, headers http.Header) string {
-	stringToSign := getStringToSignV2(method, encodedResource, encodedQuery, headers, "")
+func signatureV2(cred auth.Credentials, method, encodedResource string, query url.Values, headers http.Header) string {
+	stringToSign := getStringToSignV2(method, encodedResource, query, headers, "")
 	signature := calculateSignatureV2(stringToSign, cred.SecretKey)
 	return signature
 }
@@ -342,47 +354,29 @@ func canonicalizedAmzHeadersV2(headers http.Header) string {
 	return strings.Join(canonicalHeaders, "\n")
 }
 
-// Return canonical resource string.
-func canonicalizedResourceV2(encodedResource, encodedQuery string) string {
-	queries := strings.Split(encodedQuery, "&")
-	keyval := make(map[string]string)
-	for _, query := range queries {
-		key := query
-		val := ""
-		index := strings.Index(query, "=")
-		if index != -1 {
-			key = query[:index]
-			val = query[index+1:]
-		}
-		keyval[key] = val
-	}
-
-	var canonicalQueries []string
+// canonicalizedResourceV2 signs subresources in resourceList order, preserving
+// the original order of every value for a repeated key.
+func canonicalizedResourceV2(encodedResource string, query url.Values) string {
+	var parts []string
 	for _, key := range resourceList {
-		val, ok := keyval[key]
-		if !ok {
-			continue
+		for _, value := range query[key] {
+			if value == "" {
+				parts = append(parts, key)
+			} else {
+				parts = append(parts, key+"="+value)
+			}
 		}
-		if val == "" {
-			canonicalQueries = append(canonicalQueries, key)
-			continue
-		}
-		canonicalQueries = append(canonicalQueries, key+"="+val)
 	}
-
-	// The queries will be already sorted as resourceList is sorted, if canonicalQueries
-	// is empty strings.Join returns empty.
-	canonicalQuery := strings.Join(canonicalQueries, "&")
-	if canonicalQuery != "" {
-		return encodedResource + "?" + canonicalQuery
+	if len(parts) == 0 {
+		return encodedResource
 	}
-	return encodedResource
+	return encodedResource + "?" + strings.Join(parts, "&")
 }
 
 // Return string to sign under two different conditions.
 // - if expires string is set then string to sign includes date instead of the Date header.
 // - if expires string is empty then string to sign includes date header instead.
-func getStringToSignV2(method string, encodedResource, encodedQuery string, headers http.Header, expires string) string {
+func getStringToSignV2(method, encodedResource string, query url.Values, headers http.Header, expires string) string {
 	canonicalHeaders := canonicalizedAmzHeadersV2(headers)
 	if len(canonicalHeaders) > 0 {
 		canonicalHeaders += "\n"
@@ -410,5 +404,5 @@ func getStringToSignV2(method string, encodedResource, encodedQuery string, head
 		canonicalHeaders,
 	}, "\n")
 
-	return stringToSign + canonicalizedResourceV2(encodedResource, encodedQuery)
+	return stringToSign + canonicalizedResourceV2(encodedResource, query)
 }

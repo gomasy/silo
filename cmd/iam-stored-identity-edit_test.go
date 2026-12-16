@@ -4,6 +4,8 @@
 package cmd
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -12,6 +14,8 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	etcd "go.etcd.io/etcd/client/v3"
 )
 
 // An administrator edits an identity through a server whose cache missed
@@ -298,4 +302,192 @@ func TestIAMRefusedEditDropsStaleCache(t *testing.T) {
 			t.Error("the server that acknowledged a stale edit still caches the deleted account")
 		}
 	})
+}
+
+func TestIAMNormalizeStoredAccessKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, stored string
+		valid             bool
+	}{
+		{"exact", "reader", "reader", true},
+		{"legacy", "team/reader", "", true},
+		{"different key", "reader", "Reader", false},
+		{"empty", "", "", false},
+		{"leading separator", "/reader", "", false},
+		{"trailing separator", "reader/", "reader/", false},
+		{"repeated separator", "team//reader", "", false},
+		{"dot component", "team/./reader", "", false},
+		{"parent component", "team/../reader", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newUserIdentity(auth.Credentials{AccessKey: tc.stored})
+			err := normalizeUserIdentity(&u, tc.key)
+			if !tc.valid {
+				if !errors.Is(err, errIAMIdentityGone) || u.Credentials.AccessKey != tc.stored {
+					t.Fatalf("rejected key: err=%v, stored key=%q", err, u.Credentials.AccessKey)
+				}
+				return
+			}
+			mustIAM(t, err)
+			if u.Credentials.AccessKey != tc.key {
+				t.Fatalf("got key %q, want %q", u.Credentials.AccessKey, tc.key)
+			}
+		})
+	}
+}
+
+// Serve a single stored identity without a live etcd server.
+type iamIdentityKV struct {
+	etcd.KV
+	item *mvccpb.KeyValue
+}
+
+func (kv iamIdentityKV) Get(_ context.Context, key string, _ ...etcd.OpOption) (*etcd.GetResponse, error) {
+	if string(kv.item.Key) != key {
+		return &etcd.GetResponse{}, nil
+	}
+	return &etcd.GetResponse{Count: 1, Kvs: []*mvccpb.KeyValue{kv.item}}, nil
+}
+
+func TestIAMLoadStoredAccessKey(t *testing.T) {
+	ctx, _, obj := prepareIAMRevisionFixture(t)
+	objects := newIAMObjectStore(obj, MinIOUsersSysType)
+	for _, tc := range []struct {
+		key, stored string
+		valid       bool
+	}{
+		{"reader", "reader", true},
+		{"team/legacy-reader", "", true},
+		{"editor", "other-editor", false},
+	} {
+		// Seed the batch fixture even when only one subtest is selected.
+		u := newUserIdentity(auth.Credentials{AccessKey: tc.stored, SecretKey: "test-password"})
+		path := getUserIdentityPath(tc.key, regUser)
+		mustIAM(t, objects.saveIAMConfig(ctx, &u, path))
+		t.Run(tc.key, func(t *testing.T) {
+			data, err := json.Marshal(u)
+			mustIAM(t, err)
+			item := &mvccpb.KeyValue{Key: []byte(path), Value: data}
+			ies := newIAMEtcdStore(&etcd.Client{KV: iamIdentityKV{item: item}}, MinIOUsersSysType)
+			for _, store := range []IAMStorageAPI{objects, ies} {
+				loaded := make(map[string]UserIdentity)
+				loadErr := store.loadUser(ctx, tc.key, regUser, loaded)
+				secret, keyErr := store.loadSecretKey(ctx, tc.key, regUser)
+				if !tc.valid {
+					if !errors.Is(loadErr, errNoSuchUser) || len(loaded) != 0 {
+						t.Errorf("%T: loaded %d identities, err=%v", store, len(loaded), loadErr)
+					}
+					if !errors.Is(keyErr, errNoSuchUser) || secret != "" {
+						t.Errorf("%T: expected no secret, err=%v", store, keyErr)
+					}
+					continue
+				}
+				mustIAM(t, loadErr)
+				mustIAM(t, keyErr)
+				if loaded[tc.key].Credentials.AccessKey != tc.key || secret != u.Credentials.SecretKey {
+					t.Errorf("%T: stored credentials did not round trip", store)
+				}
+			}
+			listed := make(map[string]UserIdentity)
+			err = ies.getUserKV(ctx, item, regUser, listed, iamConfigUsersPrefix)
+			if tc.valid {
+				mustIAM(t, err)
+				if listed[tc.key].Credentials.AccessKey != tc.key {
+					t.Error("etcd listing lost the stored name")
+				}
+			} else if !errors.Is(err, errNoSuchUser) || len(listed) != 0 {
+				t.Errorf("etcd listing returned %d identities, err=%v", len(listed), err)
+			}
+		})
+	}
+
+	// Concurrent object loads use a nonempty key to identify records to cache.
+	u := newUserIdentity(auth.Credentials{AccessKey: "expired-reader", Expiration: UTCNow().Add(-time.Hour)})
+	mustIAM(t, objects.saveIAMConfig(ctx, &u, getUserIdentityPath("expired-reader", regUser)))
+	got, err := objects.loadUserConcurrent(ctx, regUser, "reader/"+iamIdentityFile, "editor/"+iamIdentityFile, "expired-reader/"+iamIdentityFile)
+	mustIAM(t, err)
+	if got[0].Credentials.AccessKey != "reader" || got[1].Credentials.AccessKey != "" || got[2].Credentials.AccessKey != "" {
+		t.Error("only the current matching identity should be cacheable")
+	}
+}
+
+func TestIAMAccessKeyInventory(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	// Canonical names may share a prefix with an existing record.
+	users := []string{"team", "team/" + iamIdentityFile, "team.json/reader", "staff" + globalDirSuffix}
+	for _, key := range users {
+		_, err := f.sys.CreateUser(f.ctx, key, madmin.AddOrUpdateUserReq{SecretKey: "test-password", Status: madmin.AccountEnabled})
+		mustIAM(t, err)
+		_, err = f.sys.PolicyDBSet(f.ctx, key, "readonly", regUser, false)
+		mustIAM(t, err)
+	}
+	services := []string{globalDirSuffix, "ops" + globalDirSuffixWithSlash + "daily", "ops/key" + globalDirSuffix}
+	for _, key := range services {
+		f.service(t, key)
+	}
+
+	// Use a fresh cache so a lookup cannot fill in a missing list entry.
+	store := f.sibling(t)
+	for _, key := range users {
+		if u, ok := store.GetUser(key); !ok || u.Credentials.AccessKey != key {
+			t.Errorf("missing user %q after reload", key)
+		}
+		if mp, ok := store.GetMappedPolicy(key, false); !ok || mp.Policies != "readonly" {
+			t.Errorf("missing policy for %q after reload", key)
+		}
+	}
+	for _, key := range services {
+		if u, ok := store.GetUser(key); !ok || u.Credentials.AccessKey != key || u.Credentials.ParentUser != f.parent.AccessKey {
+			t.Errorf("missing service account %q after reload", key)
+		}
+	}
+}
+
+func TestIAMRejectNoncanonicalAccessKey(t *testing.T) {
+	// No storage is attached. Rejection must precede reads and expiry cleanup.
+	ctx := t.Context()
+	objects := newIAMObjectStore(nil, MinIOUsersSysType)
+	ies := newIAMEtcdStore(nil, MinIOUsersSysType)
+	sys := NewIAMSys()
+	sys.store = &IAMStoreSys{IAMStorageAPI: objects}
+	close(sys.configLoaded)
+	expired := UTCNow().Add(-time.Hour)
+	for _, key := range []string{"", "/reader", "reader/", "team//reader", "team/./reader", "team/../reader"} {
+		req := madmin.AddOrUpdateUserReq{SecretKey: "test-password", Status: madmin.AccountEnabled}
+		if _, err := sys.store.AddUser(ctx, key, req); !errors.Is(err, errInvalidArgument) {
+			t.Errorf("add user %q: %v", key, err)
+		}
+		cred := auth.Credentials{AccessKey: key, SecretKey: req.SecretKey, ParentUser: "team"}
+		if _, err := sys.store.AddServiceAccount(ctx, cred); !errors.Is(err, errInvalidArgument) {
+			t.Errorf("add service account %q: %v", key, err)
+		}
+
+		// A cached entry must follow the same rule as a fresh load.
+		objects.iamUsersMap[key] = newUserIdentity(auth.Credentials{AccessKey: key, SecretKey: req.SecretKey})
+		if _, ok, err := sys.CheckKey(ctx, key); err != nil || ok {
+			t.Errorf("check cached key %q: ok=%v, err=%v", key, ok, err)
+		}
+
+		loaded := make(map[string]UserIdentity)
+		for _, store := range []IAMStorageAPI{objects, ies} {
+			if err := store.loadUser(ctx, key, regUser, loaded); !errors.Is(err, errNoSuchUser) {
+				t.Errorf("%T: load %q: %v", store, key, err)
+			}
+			if secret, err := store.loadSecretKey(ctx, key, regUser); !errors.Is(err, errNoSuchUser) || secret != "" {
+				t.Errorf("%T: expected no secret for %q, err=%v", store, key, err)
+			}
+		}
+		for _, u := range []UserIdentity{
+			{Credentials: auth.Credentials{Expiration: expired}},
+			{Deleted: true, ExpiresAt: expired},
+		} {
+			if err := ies.addUser(ctx, key, stsUser, u, loaded); !errors.Is(err, errNoSuchUser) {
+				t.Errorf("etcd accepted invalid name %q during expiry: %v", key, err)
+			}
+		}
+		item := &mvccpb.KeyValue{Key: []byte(iamConfigUsersPrefix + key + "/" + iamIdentityFile), Value: []byte("{}")}
+		if err := ies.getUserKV(ctx, item, regUser, loaded, iamConfigUsersPrefix); !errors.Is(err, errNoSuchUser) || len(loaded) != 0 {
+			t.Errorf("etcd listing: %q loaded %d identities, err=%v", key, len(loaded), err)
+		}
+	}
 }

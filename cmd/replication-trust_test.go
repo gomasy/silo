@@ -42,7 +42,7 @@ func TestAPIReplicationTrustProtectsSSECReads(t *testing.T) {
 	})
 }
 
-func testAPIReplicationTrustProtectsSSECReads(_ ObjectLayer, instanceType, bucketName string,
+func testAPIReplicationTrustProtectsSSECReads(obj ObjectLayer, instanceType, bucketName string,
 	apiRouter http.Handler, credentials auth.Credentials, t *testing.T,
 ) {
 	previousTLS := globalIsTLS
@@ -58,7 +58,21 @@ func testAPIReplicationTrustProtectsSSECReads(_ ObjectLayer, instanceType, bucke
 		xhttp.AmzServerSideEncryptionCustomerKeyMD5:    base64.StdEncoding.EncodeToString(keyMD5[:]),
 	}
 	object := "replication-trust/ssec-read"
+	sseHeaders[xhttp.AmzObjectTagging] = "stage=ready"
 	putCopyChecksumSource(t, apiRouter, credentials, bucketName, object, data, sseHeaders)
+	delete(sseHeaders, xhttp.AmzObjectTagging)
+
+	taggedPeer := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucketName+`/*"},
+		{"Effect":"Allow","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::`+bucketName+`/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"ready"}}}
+	]}`)
+
+	deniedPeer := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":["s3:GetObject","s3:ReplicateObject"],"Resource":"arn:aws:s3:::`+bucketName+`/*"},
+		{"Effect":"Deny","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::`+bucketName+`/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"ready"}}}
+	]}`)
 
 	readerOnly := newObjectAttributesAuthzUser(t, instanceType, bucketName, `"s3:GetObject"`)
 	replicator := newObjectAttributesAuthzUser(t, instanceType, bucketName, `"s3:GetObject","s3:ReplicateObject"`)
@@ -81,11 +95,15 @@ func testAPIReplicationTrustProtectsSSECReads(_ ObjectLayer, instanceType, bucke
 	}{
 		{name: "get/reader/fake-marker", method: http.MethodGet, creds: readerOnly, headers: marker, wantStatus: http.StatusBadRequest},
 		{name: "get/replicator/trusted", method: http.MethodGet, creds: replicator, headers: marker, wantStatus: http.StatusOK, wantCipher: true},
+		{name: "get/explicit-deny", method: http.MethodGet, creds: deniedPeer, headers: marker, wantStatus: http.StatusBadRequest},
+		{name: "get/conditional", method: http.MethodGet, creds: taggedPeer, headers: marker, wantStatus: http.StatusOK, wantCipher: true},
 		{name: "get/root/trusted", method: http.MethodGet, creds: credentials, headers: marker, wantStatus: http.StatusOK, wantCipher: true},
 		{name: "get/replicator/wrong-case", method: http.MethodGet, creds: replicator, headers: wrongCaseMarker, wantStatus: http.StatusBadRequest},
 		{name: "get/reader/key", method: http.MethodGet, creds: readerOnly, headers: sseHeaders, wantStatus: http.StatusOK, wantPlain: true},
 		{name: "head/reader/fake-marker", method: http.MethodHead, creds: readerOnly, headers: marker, wantStatus: http.StatusBadRequest},
 		{name: "head/reader/conditional-oracle", method: http.MethodHead, creds: readerOnly, headers: conditionalMarker, wantStatus: http.StatusBadRequest},
+		{name: "head/explicit-deny", method: http.MethodHead, creds: deniedPeer, headers: marker, wantStatus: http.StatusBadRequest},
+		{name: "head/conditional", method: http.MethodHead, creds: taggedPeer, headers: marker, wantStatus: http.StatusOK},
 		{name: "head/replicator/trusted", method: http.MethodHead, creds: replicator, headers: marker, wantStatus: http.StatusOK},
 		{name: "head/replicator/wrong-case", method: http.MethodHead, creds: replicator, headers: wrongCaseMarker, wantStatus: http.StatusBadRequest},
 	} {
@@ -108,6 +126,20 @@ func testAPIReplicationTrustProtectsSSECReads(_ ObjectLayer, instanceType, bucke
 			}
 		})
 	}
+
+	t.Run(instanceType+"/metadata unavailable", func(t *testing.T) {
+		defer setObjectLayer(obj)
+		setObjectLayer(&lockBoundaryReadFailure{ObjectLayer: obj, bucket: bucketName, key: object, destinationError: errErasureReadQuorum})
+		target := getGetObjectURL("", bucketName, object)
+		rec := retentionAuthzRequest(t, apiRouter, replicator, http.MethodGet, target, nil, marker)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("ordinary SSE-C read without a key: status %d, want 400", rec.Code)
+		}
+		rec = retentionAuthzRequest(t, apiRouter, credentials, http.MethodPut, target, []byte("new"), marker)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("metadata unavailable: status %d, want 503: %s", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 func TestReplicationTrustControlsInternalOptionsAndEvents(t *testing.T) {
@@ -148,9 +180,12 @@ func TestReplicationTrustControlsInternalOptionsAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !trustedComplete.ReplicationRequest || trustedComplete.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"] != "123" ||
+	if !trustedComplete.ReplicationRequest || !trustedComplete.MTime.Equal(mtime) ||
 		trustedComplete.UserDefined[ReplicationSsecChecksumHeader] != "checksum" {
 		t.Fatalf("trusted completion lost internal metadata: %#v", trustedComplete)
+	}
+	if _, ok := trustedComplete.UserDefined[ReservedMetadataPrefix+"Actual-Object-Size"]; ok {
+		t.Fatal("trusted completion forwarded the source size")
 	}
 
 	req := &http.Request{Header: headers.Clone(), Form: make(url.Values)}
@@ -163,6 +198,427 @@ func TestReplicationTrustControlsInternalOptionsAndEvents(t *testing.T) {
 	if _, ok := extractReqParams(req)[xhttp.MinIOSourceReplicationRequest]; !ok {
 		t.Fatal("trusted replication marker was not propagated to events")
 	}
+}
+
+func TestReplicationTargetTags(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		oi      ObjectInfo
+		err     error
+		want    string
+		wantErr error
+	}{
+		{name: "stored", oi: ObjectInfo{UserTags: "stage=ready"}, want: "stage=ready"},
+		{name: "new object", err: ObjectNotFound{}},
+		{name: "new version", err: VersionNotFound{}},
+		{name: "missing bucket", err: BucketNotFound{}},
+		{name: "current marker", oi: ObjectInfo{DeleteMarker: true}, err: ObjectNotFound{}},
+		{name: "named marker", oi: ObjectInfo{DeleteMarker: true}, err: MethodNotAllowed{}},
+		{name: "marker without error", oi: ObjectInfo{DeleteMarker: true, UserTags: "stage=ready"}},
+		{name: "method error on object", err: MethodNotAllowed{}, wantErr: MethodNotAllowed{}},
+		{name: "unreadable", err: errErasureReadQuorum, wantErr: errErasureReadQuorum},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := replicationTargetTags(tc.oi, tc.err)
+			if got != tc.want || err != tc.wantErr {
+				t.Fatalf("tags = %q, err = %v, want %q, %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestAPIReplicationTrustStoredTags(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		objAPITest:        testAPIReplicationTrustStoredTags,
+	})
+}
+
+func testAPIReplicationTrustStoredTags(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+	ready := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject","s3:GetObjectVersion"],"Resource":"arn:aws:s3:::`+bucket+`/*"},
+		{"Effect":"Allow","Action":["s3:ReplicateObject","s3:ReplicateDelete"],"Resource":"arn:aws:s3:::`+bucket+`/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"ready"}}}
+	]}`)
+	exceptHeld := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":["s3:PutObject","s3:DeleteObject","s3:GetObjectVersion","s3:ReplicateObject","s3:ReplicateDelete"],"Resource":"arn:aws:s3:::`+bucket+`/*"},
+		{"Effect":"Deny","Action":["s3:ReplicateObject","s3:ReplicateDelete"],"Resource":"arn:aws:s3:::`+bucket+`/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"held"}}}
+	]}`)
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		t.Run(backend+"/"+method, func(t *testing.T) {
+			key := "tagged-" + method
+			older := putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+			current := putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=held"})
+			headers := map[string]string{xhttp.MinIOSourceReplicationRequest: "true", xhttp.AmzBucketReplicationStatus: "REPLICA"}
+			var body []byte
+			want := http.StatusNoContent
+			if method == http.MethodPut {
+				body = []byte("data")
+				headers[xhttp.AmzObjectTagging] = "stage=ready"
+				want = http.StatusOK
+			}
+			latest := makeTestTargetURL("", bucket, key, nil)
+			for _, tc := range []struct {
+				name string
+				cred auth.Credentials
+			}{
+				{"explicit deny", exceptHeld},
+				{"condition unmet", ready},
+			} {
+				rec := retentionAuthzRequest(t, router, tc.cred, method, latest, body, headers)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("current version (%s): status %d, want 403: %s", tc.name, rec.Code, rec.Body.String())
+				}
+			}
+			oi, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+			if err != nil || oi.VersionID != current || oi.UserTags != "stage=held" {
+				t.Fatalf("current version changed: version %q, tags %q, err %v", oi.VersionID, oi.UserTags, err)
+			}
+			target := makeTestTargetURL("", bucket, key, url.Values{xhttp.VersionID: {older}})
+			rec := retentionAuthzRequest(t, router, ready, method, target, body, headers)
+			if rec.Code != want {
+				t.Fatalf("named version: status %d, want %d: %s", rec.Code, want, rec.Body.String())
+			}
+		})
+	}
+
+	t.Run(backend+"/copy destination", func(t *testing.T) {
+		const key = "copy-destination"
+		source := putObjectLockVersion(t, obj, bucket, "source", nil)
+		older := putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+		putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=held"})
+		target := makeTestTargetURL("", bucket, key, url.Values{xhttp.VersionID: {older}})
+		headers := map[string]string{
+			xhttp.AmzCopySource:                 "/" + bucket + "/source?versionId=" + source,
+			xhttp.MinIOSourceReplicationRequest: "true",
+			xhttp.AmzBucketReplicationStatus:    "REPLICA",
+		}
+		rec := retentionAuthzRequest(t, router, exceptHeld, http.MethodPut, getCopyObjectURL("", bucket, key), nil, headers)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("copy to current version: status %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+		rec = retentionAuthzRequest(t, router, ready, http.MethodPut, target, nil, headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("copy to named version: status %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run(backend+"/ordinary marker fallback", func(t *testing.T) {
+		const key = "ordinary"
+		putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=held"})
+		headers := map[string]string{xhttp.MinIOSourceReplicationRequest: "true", xhttp.MinIOSourceETag: "source-etag"}
+		rec := retentionAuthzRequest(t, router, exceptHeld, http.MethodPut, getPutObjectURL("", bucket, key), []byte("ordinary"), headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("ordinary put: status %d: %s", rec.Code, rec.Body.String())
+		}
+		oi, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+		if err != nil || oi.ETag == "source-etag" || oi.Size != 8 {
+			t.Fatalf("ordinary put: ETag %q, size %d, err %v", oi.ETag, oi.Size, err)
+		}
+	})
+
+	testReplicationWriteTargets(t, obj, backend, bucket, router, ready, exceptHeld)
+	testMultipartReplicationTags(t, obj, backend, bucket, router, ready, exceptHeld)
+
+	t.Run(backend+"/archive entry", func(t *testing.T) {
+		// A PAX entry chooses its own version and new tags. A plain entry
+		// uses the archive's version. Both selected versions already have tags.
+		const key, plain = "archive-entry", "archive-plain"
+		older := putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+		putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=held"})
+		fallback := putObjectLockVersion(t, obj, bucket, plain, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+		putObjectLockVersion(t, obj, bucket, plain, map[string]string{xhttp.AmzObjectTagging: "stage=held"})
+		var body bytes.Buffer
+		tw := tar.NewWriter(&body)
+		pax := map[string]string{"minio.versionId": older, "minio.metadata." + xhttp.AmzObjectTagging: "stage=imported"}
+		if err := tw.WriteHeader(&tar.Header{Name: key, PAXRecords: pax}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: plain}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		headers := map[string]string{xhttp.AmzSnowballExtract: "true", xhttp.MinIOSourceReplicationRequest: "true", xhttp.AmzBucketReplicationStatus: "REPLICA"}
+		target := makeTestTargetURL("", bucket, "batch.tar", url.Values{xhttp.VersionID: {fallback}})
+		rec := retentionAuthzRequest(t, router, ready, http.MethodPut, target, body.Bytes(), headers)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("archive: status %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		for _, entry := range []struct{ key, version, tags string }{{key, older, "stage=imported"}, {plain, fallback, ""}} {
+			oi, err := obj.GetObjectInfo(t.Context(), bucket, entry.key, ObjectOptions{VersionID: entry.version})
+			if err != nil || oi.Size != 0 || oi.UserTags != entry.tags || oi.UserDefined[xhttp.AmzBucketReplicationStatus] != "REPLICA" {
+				t.Fatalf("%s: size %d, tags %q, status %q, err %v", entry.key, oi.Size, oi.UserTags, oi.UserDefined[xhttp.AmzBucketReplicationStatus], err)
+			}
+		}
+	})
+
+	t.Run(backend+"/tags updated before delete", func(t *testing.T) {
+		const key = "tag-change"
+		versionID := putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+		defer setObjectLayer(obj)
+		setObjectLayer(replicationDeleteTagUpdate{obj})
+		target := makeTestTargetURL("", bucket, key, url.Values{xhttp.VersionID: {versionID}})
+		headers := map[string]string{xhttp.MinIOSourceReplicationRequest: "true", xhttp.AmzBucketReplicationStatus: "REPLICA"}
+		rec := retentionAuthzRequest(t, router, ready, http.MethodDelete, target, nil, headers)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("delete after tag change: status %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+		oi, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: versionID})
+		if err != nil || oi.UserTags != "stage=held" {
+			t.Fatalf("updated version: tags %q, err %v", oi.UserTags, err)
+		}
+	})
+}
+
+func testReplicationWriteTargets(t *testing.T, obj ObjectLayer, backend, bucket string, router http.Handler, ready, exceptHeld auth.Credentials) {
+	source := putObjectLockVersion(t, obj, bucket, "write-source", nil)
+	past := UTCNow().Add(-time.Hour).Truncate(time.Second)
+	checkWrite := func(t *testing.T, key, op string, cred auth.Credentials) {
+		method, target := http.MethodPut, getPutObjectURL("", bucket, key)
+		headers := map[string]string{xhttp.MinIOSourceReplicationRequest: "true", xhttp.AmzBucketReplicationStatus: "REPLICA"}
+		want := http.StatusOK
+		var body []byte
+		switch op {
+		case "put":
+			body = []byte("new")
+		case "copy":
+			headers[xhttp.AmzCopySource] = "/" + bucket + "/write-source?versionId=" + source
+		case "archive":
+			target = getPutObjectURL("", bucket, "batch.tar")
+			headers[xhttp.AmzSnowballExtract] = "true"
+			var buf bytes.Buffer
+			tw := tar.NewWriter(&buf)
+			if err := tw.WriteHeader(&tar.Header{Name: key, ModTime: past}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			body = buf.Bytes()
+		case "delete":
+			method, want = http.MethodDelete, http.StatusNoContent
+		case "multipart":
+			method, target = http.MethodPost, getNewMultipartURL("", bucket, key)
+		}
+		rec := retentionAuthzRequest(t, router, cred, method, target, body, headers)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("replica: status %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+
+		delete(headers, xhttp.AmzBucketReplicationStatus)
+		headers[xhttp.MinIOSourceETag] = "source-etag"
+		headers[xhttp.MinIOSourceMTime] = past.Format(time.RFC3339)
+		rec = retentionAuthzRequest(t, router, cred, method, target, body, headers)
+		if rec.Code != want {
+			t.Fatalf("ordinary request: status %d, want %d: %s", rec.Code, want, rec.Body.String())
+		}
+		if op == "multipart" {
+			var init InitiateMultipartUploadResponse
+			if xml.Unmarshal(rec.Body.Bytes(), &init) != nil || init.UploadID == "" {
+				t.Fatalf("invalid upload response: %s", rec.Body.String())
+			}
+			defer obj.AbortMultipartUpload(t.Context(), bucket, key, init.UploadID, ObjectOptions{})
+			mi, err := obj.GetMultipartInfo(t.Context(), bucket, key, init.UploadID, ObjectOptions{})
+			if err != nil || mi.replicationVersionID != "" || mi.UserDefined["etag"] == "source-etag" {
+				t.Fatalf("ordinary upload: version %q, ETag %q, err %v", mi.replicationVersionID, mi.UserDefined["etag"], err)
+			}
+			return
+		}
+		oi, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+		if op == "delete" {
+			if !isErrObjectNotFound(err) || !oi.DeleteMarker || oi.ModTime.Equal(past) {
+				t.Fatalf("ordinary delete: marker %v, time %v, err %v", oi.DeleteMarker, oi.ModTime, err)
+			}
+			return
+		}
+		if err != nil || oi.UserTags != "" || oi.ETag == "source-etag" || oi.ModTime.Equal(past) {
+			t.Fatalf("ordinary write: tags %q, ETag %q, time %v, err %v", oi.UserTags, oi.ETag, oi.ModTime, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		suspended bool
+		cred      auth.Credentials
+	}{
+		{name: "generated", cred: ready},
+		{name: "suspended-conditional", suspended: true, cred: ready},
+		{name: "suspended-deny", suspended: true, cred: exceptHeld},
+	} {
+		t.Run(backend+"/"+tc.name, func(t *testing.T) {
+			ops := []string{"put", "copy", "archive", "delete", "multipart"}
+			for _, op := range ops {
+				key := tc.name + "-" + op
+				if tc.suspended {
+					// The current ready version and the null version have different tags.
+					_, err := obj.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, strings.NewReader("old"), 3, "", ""), ObjectOptions{
+						VersionID: nullVersionID, UserDefined: map[string]string{xhttp.AmzObjectTagging: "stage=held"},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+			}
+			if tc.suspended {
+				setVersioning := func(config []byte) {
+					if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, config); err != nil {
+						t.Fatal(err)
+					}
+				}
+				defer setVersioning(enabledBucketVersioningConfig)
+				setVersioning([]byte(`<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`))
+			}
+			for _, op := range ops {
+				t.Run(op, func(t *testing.T) {
+					checkWrite(t, tc.name+"-"+op, op, tc.cred)
+				})
+			}
+		})
+	}
+}
+
+func testMultipartReplicationTags(t *testing.T, obj ObjectLayer, backend, bucket string, router http.Handler, ready, exceptHeld auth.Credentials) {
+	t.Run(backend+"/multipart/legacy replica", func(t *testing.T) {
+		const key = "legacy"
+		// An upload created before the separate initiation marker was stored.
+		up, err := obj.NewMultipartUpload(t.Context(), bucket, key, ObjectOptions{
+			Versioned: true, UserDefined: map[string]string{xhttp.AmzBucketReplicationStatus: "REPLICA"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := map[string]string{xhttp.MinIOSourceReplicationRequest: "true"}
+		part := getPutObjectPartURL("", bucket, key, up.UploadID, "1")
+		rec := retentionAuthzRequest(t, router, exceptHeld, http.MethodPut, part, []byte("part"), nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("ordinary part: status %d, want 403", rec.Code)
+		}
+		rec = retentionAuthzRequest(t, router, ready, http.MethodPut, part, []byte("part"), marker)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("part without matching destination tags: status %d, want 403", rec.Code)
+		}
+		rec = retentionAuthzRequest(t, router, exceptHeld, http.MethodPut, part, []byte("part"), marker)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upload part: status %d: %s", rec.Code, rec.Body.String())
+		}
+		body := multipartConditionCompleteBody([]CompletePart{{PartNumber: 1, ETag: multipartConditionResponseETag(rec)}})
+		complete := getCompleteMultipartUploadURL("", bucket, key, up.UploadID)
+		rec = retentionAuthzRequest(t, router, exceptHeld, http.MethodPost, complete, []byte(body), nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("ordinary completion: status %d, want 403", rec.Code)
+		}
+		rec = retentionAuthzRequest(t, router, exceptHeld, http.MethodPost, complete, []byte(body), marker)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("replica completion: status %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name               string
+		cred               auth.Credentials
+		changeBeforeCommit bool
+		copyPart           bool
+		markerOnly         bool
+	}{
+		{name: "conditional", cred: ready},
+		{name: "except-held", cred: exceptHeld},
+		{name: "updated", cred: exceptHeld, changeBeforeCommit: true},
+		{name: "copy", cred: ready, copyPart: true},
+		{name: "marker", cred: ready, markerOnly: true},
+	} {
+		t.Run(backend+"/multipart/"+tc.name, func(t *testing.T) {
+			key := "multipart-" + tc.name
+			older := putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=ready"})
+			putObjectLockVersion(t, obj, bucket, key, map[string]string{xhttp.AmzObjectTagging: "stage=held"})
+			const sourceETag = "0123456789abcdef0123456789abcdef-1"
+			mtime := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+			headers := map[string]string{
+				xhttp.MinIOSourceReplicationRequest: "true",
+				xhttp.AmzBucketReplicationStatus:    "REPLICA",
+				xhttp.MinIOSourceETag:               sourceETag,
+			}
+			if tc.markerOnly {
+				delete(headers, xhttp.AmzBucketReplicationStatus)
+			}
+			target := getNewMultipartURL("", bucket, key) + "&versionId=" + older
+			rec := retentionAuthzRequest(t, router, tc.cred, http.MethodPost, target, nil, headers)
+			var init InitiateMultipartUploadResponse
+			if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &init) != nil || init.UploadID == "" {
+				t.Fatalf("init: status %d: %s", rec.Code, rec.Body.String())
+			}
+			marker := map[string]string{xhttp.MinIOSourceReplicationRequest: "true"}
+			part := getPutObjectPartURL("", bucket, key, init.UploadID, "1")
+			var partETag string
+			if tc.copyPart {
+				marker[xhttp.AmzCopySource] = "/" + bucket + "/" + key + "?versionId=" + older
+				rec = retentionAuthzRequest(t, router, tc.cred, http.MethodPut, part, nil, marker)
+				delete(marker, xhttp.AmzCopySource)
+				var copied CopyObjectPartResponse
+				if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &copied) != nil {
+					t.Fatalf("copy part: status %d: %s", rec.Code, rec.Body.String())
+				}
+				partETag = canonicalizeETag(copied.ETag)
+			} else {
+				rec = retentionAuthzRequest(t, router, tc.cred, http.MethodPut, part, []byte("part"), marker)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("part: status %d: %s", rec.Code, rec.Body.String())
+				}
+				partETag = multipartConditionResponseETag(rec)
+			}
+			body := multipartConditionCompleteBody([]CompletePart{{PartNumber: 1, ETag: partETag}})
+			marker[xhttp.MinIOSourceMTime] = mtime.Format(time.RFC3339Nano)
+			marker[xhttp.MinIOSourceETag] = sourceETag
+			if tc.changeBeforeCommit {
+				defer setObjectLayer(obj)
+				setObjectLayer(replicationCompletionTagUpdate{obj, older})
+			}
+			complete := getCompleteMultipartUploadURL("", bucket, key, init.UploadID)
+			rec = retentionAuthzRequest(t, router, tc.cred, http.MethodPost, complete, []byte(body), marker)
+			oi, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: older})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.changeBeforeCommit {
+				if rec.Code != http.StatusForbidden || oi.UserTags != "stage=held" || oi.ETag == sourceETag {
+					t.Fatalf("changed destination: status %d, tags %q, ETag %q", rec.Code, oi.UserTags, oi.ETag)
+				}
+				return
+			}
+			if rec.Code != http.StatusOK || oi.ETag != sourceETag || !oi.ModTime.Equal(mtime) {
+				t.Fatalf("completion: status %d, ETag %q, time %v: %s", rec.Code, oi.ETag, oi.ModTime, rec.Body.String())
+			}
+			assertObjectMetadataKeysAbsent(t, oi.UserDefined, multipartMetaReplication)
+		})
+	}
+}
+
+type replicationCompletionTagUpdate struct {
+	ObjectLayer
+	versionID string
+}
+
+// Change the selected version after the preflight and before lock acquisition.
+func (l replicationCompletionTagUpdate) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, parts []CompletePart, opts ObjectOptions) (ObjectInfo, error) {
+	if _, err := l.PutObjectTags(ctx, bucket, object, "stage=held", ObjectOptions{VersionID: l.versionID}); err != nil {
+		return ObjectInfo{}, err
+	}
+	return l.ObjectLayer.CompleteMultipartUpload(ctx, bucket, object, uploadID, parts, opts)
+}
+
+type replicationDeleteTagUpdate struct{ ObjectLayer }
+
+// Commit a tag change between the handler's initial read and the locked delete.
+func (l replicationDeleteTagUpdate) DeleteObject(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
+	if _, err := l.PutObjectTags(ctx, bucket, object, "stage=held", ObjectOptions{VersionID: opts.VersionID}); err != nil {
+		return ObjectInfo{}, err
+	}
+	return l.ObjectLayer.DeleteObject(ctx, bucket, object, opts)
 }
 
 func TestAPIPutObjectReplicationTrust(t *testing.T) {
@@ -381,6 +837,77 @@ func testAPISnowballReplicationTrustIsPerEntry(obj ObjectLayer, instanceType, bu
 	}
 }
 
+func TestAPISnowballEntryModTime(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:          t,
+		objAPITest: testAPISnowballEntryModTime,
+	})
+}
+
+func testAPISnowballEntryModTime(obj ObjectLayer, instanceType, bucketName string,
+	apiRouter http.Handler, _ auth.Credentials, t *testing.T,
+) {
+	credentials := newSnowballReplicationTrustUser(t, instanceType, bucketName, "replica/")
+	now := UTCNow().Truncate(time.Second)
+	past, future := now.Add(-time.Hour), now.Add(time.Hour)
+	suspended := []byte(`<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>`)
+	for _, tc := range []struct {
+		name       string
+		versioning []byte
+		entryTime  time.Time
+		marker     bool
+		keepTime   bool
+	}{
+		{name: "unversioned", entryTime: past, keepTime: true},
+		{name: "clock-ahead", entryTime: future},
+		{name: "missing-time"},
+		{name: "enabled", versioning: enabledBucketVersioningConfig, entryTime: past},
+		{name: "outside-replica-prefix", versioning: enabledBucketVersioningConfig, entryTime: past, marker: true},
+		{name: "replica/past", versioning: enabledBucketVersioningConfig, entryTime: past, marker: true, keepTime: true},
+		{name: "replica/clock-ahead", versioning: enabledBucketVersioningConfig, entryTime: future, marker: true, keepTime: true},
+		{name: "replica/missing-time", versioning: enabledBucketVersioningConfig, marker: true},
+		{name: "suspended", versioning: suspended, entryTime: past},
+	} {
+		t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+			if tc.versioning != nil {
+				if _, err := globalBucketMetadataSys.Update(t.Context(), bucketName, bucketVersioningConfig, tc.versioning); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var body bytes.Buffer
+			tw := tar.NewWriter(&body)
+			if err := tw.WriteHeader(&tar.Header{Name: tc.name, Mode: 0o600, ModTime: tc.entryTime}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			headers := map[string]string{xhttp.AmzSnowballExtract: "true"}
+			if tc.marker {
+				headers[xhttp.MinIOSourceReplicationRequest] = "true"
+			}
+			start := UTCNow()
+			putCopyChecksumSource(t, apiRouter, credentials, bucketName, "archive.tar", body.Bytes(), headers)
+			end := UTCNow()
+
+			info, err := obj.GetObjectInfo(t.Context(), bucketName, tc.name, ObjectOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepTime {
+				if !info.ModTime.Equal(tc.entryTime) {
+					t.Errorf("modification time = %v, want entry time %v", info.ModTime, tc.entryTime)
+				}
+			} else if info.ModTime.Before(start) || info.ModTime.After(end) {
+				t.Errorf("modification time = %v, want upload time in [%v, %v]", info.ModTime, start, end)
+			}
+		})
+	}
+}
+
 func TestAPISnowballInheritsBucketEncryption(t *testing.T) {
 	defer DetectTestLeak(t)()
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
@@ -529,6 +1056,60 @@ func testAPICopyObjectMarkerOnlyDoesNotCopyCiphertext(obj ObjectLayer, instanceT
 		t.Fatalf("%s: CopyObject status %d: %s", instanceType, rec.Code, rec.Body.String())
 	}
 	assertObjectContents(t, obj, bucketName, dstObject, data)
+}
+
+func TestAPIFederatedCopyPartReplicationTrust(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:         t,
+		endpoints: []string{"CopyObjectPart", "PutObjectPart", "PutObject"},
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			putCopyChecksumSource(t, router, cred, bucket, "source", []byte("part"), nil)
+			remote, capture, cleanup := setupCopyObjectFederation(t, obj, router, backend, bucket)
+			defer cleanup()
+			peer := createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::`+bucket+`/source"},
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::`+remote+`/*"},
+				{"Effect":"Allow","Action":"s3:ReplicateObject","Resource":"arn:aws:s3:::`+remote+`/allowed"}
+			]}`)
+			headers := map[string]string{
+				xhttp.AmzCopySource:                 "/" + bucket + "/source",
+				xhttp.MinIOSourceReplicationRequest: "true",
+				xhttp.AmzBucketReplicationStatus:    "REPLICA",
+			}
+			copyPart := func(key string, want int) {
+				t.Helper()
+				up, err := obj.NewMultipartUpload(t.Context(), remote, key, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer obj.AbortMultipartUpload(t.Context(), remote, key, up.UploadID, ObjectOptions{})
+				target := getCopyObjectPartURL("", remote, key, up.UploadID, "1")
+				rec := retentionAuthzRequest(t, router, peer, http.MethodPut, target, nil, headers)
+				if rec.Code != want {
+					t.Fatalf("%s: status %d, want %d: %s", key, rec.Code, want, rec.Body.String())
+				}
+			}
+			copyPart("ordinary", http.StatusForbidden)
+			capture.mu.Lock()
+			if len(capture.headers) != 0 {
+				t.Error("denied copy reached the remote deployment")
+			}
+			capture.mu.Unlock()
+
+			copyPart("allowed", http.StatusOK)
+			capture.mu.Lock()
+			defer capture.mu.Unlock()
+			if len(capture.headers) == 0 {
+				t.Fatal("allowed copy was not forwarded")
+			}
+			for _, h := range capture.headers {
+				if hasReplicationRequestHeaders(h) {
+					t.Error("forwarded ordinary part carried replication controls")
+				}
+			}
+		},
+	})
 }
 
 func TestAPIDeleteObjectReplicationTrust(t *testing.T) {
@@ -794,15 +1375,11 @@ func testAPISSECMultipartReplicationTrust(obj ObjectLayer, instanceType, bucketN
 	if err != nil {
 		t.Fatal(err)
 	}
-	actualSize, err := sourceInfo.GetActualSize()
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Completion must record the plaintext size even when the peer omits it.
 	replCompleteHeaders := map[string]string{
-		xhttp.MinIOSourceReplicationRequest:    "true",
-		xhttp.MinIOSourceMTime:                 sourceInfo.ModTime.Format(time.RFC3339Nano),
-		xhttp.MinIOSourceETag:                  sourceInfo.ETag,
-		xhttp.MinIOReplicationActualObjectSize: strconv.FormatInt(actualSize, 10),
+		xhttp.MinIOSourceReplicationRequest: "true",
+		xhttp.MinIOSourceMTime:              sourceInfo.ModTime.Format(time.RFC3339Nano),
+		xhttp.MinIOSourceETag:               sourceInfo.ETag,
 	}
 	replCompleteReq, err := newTestSignedRequestV4(http.MethodPost,
 		getCompleteMultipartUploadURL("", bucketName, object, replicaInit.UploadID), int64(len(replCompleteBody)),
@@ -814,6 +1391,14 @@ func testAPISSECMultipartReplicationTrust(obj ObjectLayer, instanceType, bucketN
 	apiRouter.ServeHTTP(replCompleteRec, replCompleteReq)
 	if replCompleteRec.Code != http.StatusOK {
 		t.Fatalf("replica Complete status %d: %s", replCompleteRec.Code, replCompleteRec.Body.String())
+	}
+
+	replica, err := obj.GetObjectInfo(t.Context(), bucketName, object, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := replica.UserDefined[ReservedMetadataPrefix+"actual-size"]; got != strconv.Itoa(len(data)) {
+		t.Fatalf("replica actual-size = %q, want %d", got, len(data))
 	}
 
 	getReq, err := newTestSignedRequestV4(http.MethodGet, getGetObjectURL("", bucketName, object),
@@ -830,10 +1415,7 @@ func testAPISSECMultipartReplicationTrust(obj ObjectLayer, instanceType, bucketN
 		t.Fatal("replicated SSE-C multipart object did not decrypt to source plaintext")
 	}
 
-	// A replicated SSE-C part is written as raw ciphertext, so its stored
-	// ActualSize is the ciphertext length. GetObjectAttributes must still
-	// report the part's plaintext length, which for this single-part object
-	// is the whole object size.
+	// Both the part and the object must report the same plaintext length.
 	attributes := attributesPartsFetch(t, apiRouter, credentials, bucketName, object, sseHeaders)
 	if len(attributes.ObjectParts.Parts) != 1 {
 		t.Fatalf("replica attributes part count %d, want 1", len(attributes.ObjectParts.Parts))

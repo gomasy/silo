@@ -37,7 +37,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/minio/internal/dsync"
 	"github.com/minio/minio/internal/logger"
-	"github.com/pgsty/silo-pkg/v3/console"
 	"github.com/pgsty/silo-pkg/v3/sync/errgroup"
 	"github.com/puzpuzpuz/xsync/v3"
 )
@@ -283,30 +282,41 @@ func (s *erasureSets) connectDisks(log bool) {
 // the set topology, this monitoring happens at a given monitoring interval.
 func (s *erasureSets) monitorAndConnectEndpoints(ctx context.Context, monitorInterval time.Duration) {
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-
-	time.Sleep(time.Duration(r.Float64() * float64(time.Second)))
-
-	// Pre-emptively connect the disks if possible.
-	s.connectDisks(false)
-
-	monitor := time.NewTimer(monitorInterval)
+	monitor := time.NewTimer(time.Duration(r.Float64() * float64(time.Second)))
 	defer monitor.Stop()
 
+	// A peer may become available just after the first pass. Retry empty
+	// slots briefly without changing the steady-state healing interval.
+	backoff := 250 * time.Millisecond
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-monitor.C:
-			if serverDebugLog {
-				console.Debugln("running drive monitoring")
+			s.connectDisks(backoff >= monitorInterval)
+			next := monitorInterval
+			if backoff < monitorInterval && s.hasUnattachedDisk() {
+				next = min(monitorInterval, backoff+time.Duration(r.Int63n(int64(backoff/2))))
+				backoff *= 2
+			} else {
+				backoff = monitorInterval
 			}
-
-			s.connectDisks(true)
-
-			// Reset the timer for next interval
-			monitor.Reset(monitorInterval)
+			monitor.Reset(next)
 		}
 	}
+}
+
+func (s *erasureSets) hasUnattachedDisk() bool {
+	s.erasureDisksMu.RLock()
+	defer s.erasureDisksMu.RUnlock()
+	for _, set := range s.erasureDisks {
+		for _, disk := range set {
+			if disk == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *erasureSets) GetLockers(setIndex int) func() ([]dsync.NetLocker, string) {
@@ -523,6 +533,14 @@ func (s *erasureSets) cleanupStaleUploads(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			policies := globalBucketMetadataSys
+			if policies == nil || !policies.Initialized() {
+				break
+			}
+			// One cache check per pool and sweep, never per disk or upload.
+			if !policies.needsUploadIdentity() {
+				policies = nil
+			}
 			var wg sync.WaitGroup
 			for _, set := range s.sets {
 				wg.Add(1)
@@ -531,7 +549,7 @@ func (s *erasureSets) cleanupStaleUploads(ctx context.Context) {
 					if set == nil {
 						return
 					}
-					set.cleanupStaleUploads(ctx)
+					set.cleanupStaleUploads(ctx, policies)
 				}(set)
 			}
 			wg.Wait()
@@ -905,6 +923,7 @@ func (s *erasureSets) CopyObject(ctx context.Context, srcBucket, srcObject, dstB
 		DataMovement:               dstOpts.DataMovement,
 		replicaObjectInfo:          dstOpts.replicaObjectInfo,
 		replicaContentGuard:        dstOpts.replicaContentGuard,
+		replicaGovernanceBypass:    dstOpts.replicaGovernanceBypass,
 	}
 
 	return dstSet.putObject(ctx, dstBucket, dstObject, srcInfo.PutObjReader, putOpts)

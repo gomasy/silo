@@ -57,7 +57,44 @@ func (v Value) MarshalJSON() ([]byte, error) {
 	if b, ok := v.ToBytes(); ok {
 		return b, nil
 	}
+	if a, ok := v.ToArray(); ok {
+		return appendJSONArray(nil, a)
+	}
 	return json.Marshal(v.value)
+}
+
+// appendJSONArray shares the output slice across all array levels.
+func appendJSONArray(dst []byte, values []Value) ([]byte, error) {
+	if values == nil {
+		return append(dst, "null"...), nil
+	}
+	dst = append(dst, '[')
+	for i, elem := range values {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		if nested, ok := elem.ToArray(); ok {
+			var err error
+			dst, err = appendJSONArray(dst, nested)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		leaf := elem.value
+		if _, raw := elem.ToBytes(); raw {
+			// Keep the Value marshaler for raw JSON so encoding/json
+			// validates, compacts and escapes it instead of using base64.
+			leaf = elem
+		}
+		data, err := json.Marshal(leaf)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, data...)
+	}
+	return append(dst, ']'), nil
 }
 
 // GetTypeString returns a string representation for vType
@@ -325,6 +362,27 @@ func (v Value) CSVString() string {
 	default:
 		return "CSV serialization not implemented for this type"
 	}
+}
+
+// consumeRecordBytes deducts variable-length data and one byte per array
+// element. A negative result means the value no longer fits. Fixed-size
+// scalars and encoding overhead are covered by the final wire size check.
+func (v Value) consumeRecordBytes(remaining int) int {
+	switch x := v.value.(type) {
+	case string:
+		return remaining - len(x)
+	case []byte:
+		return remaining - len(x)
+	case []Value:
+		remaining -= len(x)
+		for _, elem := range x {
+			if remaining < 0 {
+				break
+			}
+			remaining = elem.consumeRecordBytes(remaining)
+		}
+	}
+	return remaining
 }
 
 // negate negates a numeric value

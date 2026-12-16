@@ -1,8 +1,3 @@
-//go:build consistency_strict
-
-// Preserved diagnostic for the deferred strict-read policy. This is not a
-// maintenance release gate; failures record intentionally unresolved risks.
-
 // Copyright (c) 2026 Feng Ruohang
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
@@ -10,7 +5,6 @@ package cmd
 
 import (
 	"bytes"
-	madmin "github.com/minio/madmin-go/v3"
 	"io"
 	"net/http"
 	"os"
@@ -18,6 +12,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	madmin "github.com/minio/madmin-go/v3"
 )
 
 func TestStrictSingleNullQuorumReadAndConsumers(t *testing.T) {

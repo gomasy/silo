@@ -17,11 +17,10 @@ import (
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 )
 
 // Pause before the real IAM loader, which can itself read replication state.
-// TryLock below proves that a configuration writer can proceed at this point
-// without leaving deadlocked goroutines behind when this test regresses.
 type siteStatusPausedStore struct {
 	IAMStorageAPI
 	once             sync.Once
@@ -31,6 +30,20 @@ type siteStatusPausedStore struct {
 func (s *siteStatusPausedStore) loadUsers(ctx context.Context, typ IAMUserType, users map[string]UserIdentity) error {
 	s.once.Do(func() { close(s.loading); <-s.proceed })
 	return s.IAMStorageAPI.loadUsers(ctx, typ, users)
+}
+
+// Each caller holds the I/O pause until this check returns. A single failed
+// TryLock can be an unrelated reader. A lock held across I/O will instead
+// fail every attempt, without leaving a blocked writer behind.
+func trySiteLockWhilePaused(c *SiteReplicationSys) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for !c.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return true
 }
 
 func TestSiteReplicationStatusReadsStorageUnlocked(t *testing.T) {
@@ -74,7 +87,7 @@ func TestSiteReplicationStatusReadsStorageUnlocked(t *testing.T) {
 				case <-time.After(10 * time.Second):
 					t.Fatal("did not reach IAM loader")
 				}
-				if c.TryLock() {
+				if trySiteLockWhilePaused(c) {
 					switch change {
 					case "disable":
 						c.enabled = false
@@ -149,7 +162,7 @@ func TestSiteReplicationStatusRemoteUnlocked(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("did not reach peer")
 			}
-			if c.TryLock() {
+			if trySiteLockWhilePaused(c) {
 				delete(c.state.Peers, "remote")
 				c.state.UpdatedAt = updated.Add(time.Second)
 				c.Unlock()
@@ -176,6 +189,43 @@ func TestSiteReplicationStatusRemoteUnlocked(t *testing.T) {
 	}
 }
 
+type statusBucketLayer struct {
+	ObjectLayer
+	calls int
+}
+
+func (o *statusBucketLayer) GetBucketInfo(_ context.Context, bucket string, opts BucketOptions) (BucketInfo, error) {
+	o.calls++
+	if opts.Deleted {
+		return BucketInfo{Name: bucket, Deleted: time.Unix(100, 0)}, nil
+	}
+	return BucketInfo{}, BucketNotFound{Bucket: bucket}
+}
+
+func TestSiteReplicationMetaInfoBucketFilter(t *testing.T) {
+	c := &SiteReplicationSys{enabled: true, state: srState{Name: "local"}}
+	obj := &statusBucketLayer{}
+	opts := madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, PeerState: true, ShowDeleted: true}
+	for _, name := range []string{"", "ab", "photos/2026", minioMetaBucket} {
+		opts.EntityValue = name
+		info, err := c.SiteReplicationMetaInfo(t.Context(), obj, opts)
+		if err != nil || info.State.Name != "local" || len(info.Buckets) != 0 || obj.calls != 0 {
+			t.Fatalf("filter %q: state=%q buckets=%v calls=%d err=%v", name, info.State.Name, info.Buckets, obj.calls, err)
+		}
+	}
+
+	opts.EntityValue = "Legacy_Photos"
+	info, err := c.SiteReplicationMetaInfo(t.Context(), obj, opts)
+	if err != nil || len(info.Buckets) != 1 || !info.Buckets[opts.EntityValue].DeletedAt.Equal(time.Unix(100, 0)) {
+		t.Fatalf("deleted bucket: buckets=%v err=%v", info.Buckets, err)
+	}
+	opts.ShowDeleted = false
+	info, err = c.SiteReplicationMetaInfo(t.Context(), obj, opts)
+	if err != nil || len(info.Buckets) != 0 || obj.calls != 2 {
+		t.Fatalf("missing bucket: buckets=%v calls=%d err=%v", info.Buckets, obj.calls, err)
+	}
+}
+
 func TestSiteReplicationMetaInfoCachedPeerState(t *testing.T) {
 	site := newSvcAccSite(t)
 	c := &globalSiteReplicationSys
@@ -195,6 +245,151 @@ func TestSiteReplicationMetaInfoCachedPeerState(t *testing.T) {
 	mustIAM(t, err)
 	if got.State.Name != "" || got.State.Peers != nil {
 		t.Fatal("returned cached peer state that was not requested")
+	}
+}
+
+func TestSiteReplicationMetaInfoIAMCacheScope(t *testing.T) {
+	site := newSvcAccSite(t)
+	const group, bucket = "readers", "photos"
+	_, err := site.sys.AddUsersToGroup(site.ctx, group, []string{site.parent.AccessKey})
+	mustIAM(t, err)
+	mustIAM(t, site.obj.MakeBucket(site.ctx, bucket, MakeBucketOptions{}))
+
+	full := madmin.SRStatusOptions{Users: true, Groups: true, Policies: true}
+	for _, tc := range []struct {
+		name string
+		opts madmin.SRStatusOptions
+	}{
+		{"user", madmin.SRStatusOptions{Entity: madmin.SRUserEntity, EntityValue: "other-user"}},
+		{"group", madmin.SRStatusOptions{Entity: madmin.SRGroupEntity, EntityValue: "other-group"}},
+		{"policy", madmin.SRStatusOptions{Entity: madmin.SRPolicyEntity, EntityValue: "other-policy"}},
+		{"bucket", madmin.SRStatusOptions{Entity: madmin.SRBucketEntity, EntityValue: bucket}},
+		{"expiry-rule", madmin.SRStatusOptions{Entity: madmin.SRILMExpiryRuleEntity, EntityValue: "archive"}},
+		{"all-expiry-rules", madmin.SRStatusOptions{ILMExpiryRules: true}},
+		{"all-buckets", madmin.SRStatusOptions{Buckets: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &SiteReplicationSys{enabled: true}
+			opts := tc.opts
+			opts.Users, opts.Groups, opts.Policies = true, true, true
+			checkRequest := func() {
+				t.Helper()
+				got, err := c.SiteReplicationMetaInfo(site.ctx, site.obj, opts)
+				mustIAM(t, err)
+				switch {
+				case opts.Entity == madmin.SRUserEntity:
+					if len(got.UserInfoMap) != 0 || len(got.UserPolicies) != 0 {
+						t.Fatal("unexpected records for a missing user")
+					}
+				case opts.Entity == madmin.SRGroupEntity:
+					if len(got.GroupDescMap) != 0 || len(got.GroupPolicies) != 0 {
+						t.Fatal("unexpected records for a missing group")
+					}
+				case opts.Entity == madmin.SRPolicyEntity:
+					if len(got.Policies) != 0 {
+						t.Fatal("unexpected records for a missing policy")
+					}
+				case opts.Buckets || opts.Entity == madmin.SRBucketEntity:
+					if _, ok := got.Buckets[bucket]; !ok {
+						t.Fatal("requested bucket missing")
+					}
+				case opts.ILMExpiryRules || opts.Entity == madmin.SRILMExpiryRuleEntity:
+					if got.ILMExpiryRules == nil {
+						t.Fatal("requested expiry rule listing missing")
+					}
+				}
+			}
+
+			checkRequest()
+			if _, ok := c.getSRCachedIAMInfo(); ok {
+				t.Fatal("request populated the full IAM cache")
+			}
+
+			iam, err := c.SiteReplicationMetaInfo(site.ctx, site.obj, full)
+			mustIAM(t, err)
+			if _, ok := iam.UserInfoMap[site.parent.AccessKey]; !ok {
+				t.Fatal("full IAM snapshot omitted the fixture user")
+			}
+			if _, ok := iam.GroupDescMap[group]; !ok || len(iam.Policies) == 0 || iam.Buckets != nil || iam.ILMExpiryRules != nil {
+				t.Fatal("expected the full IAM snapshot with no bucket or expiry data")
+			}
+			if _, ok := c.getSRCachedIAMInfo(); !ok {
+				t.Fatal("full IAM request did not populate the cache")
+			}
+
+			checkRequest()
+			if cached, ok := c.getSRCachedIAMInfo(); !ok || !reflect.DeepEqual(cached, iam) {
+				t.Fatal("request replaced the cached IAM snapshot")
+			}
+		})
+	}
+}
+
+func TestSiteReplicationHealSTSAndParentPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		userType IAMUserType
+	}{
+		{"builtin", regUser},
+		{"external", stsUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := newSvcAccSite(t)
+			parent := site.parent.AccessKey
+			if tc.userType == stsUser {
+				parent = "uid=reader,dc=example,dc=org"
+				site.sys.store.IAMStorageAPI.(*IAMObjectStore).usersSysType = LDAPUsersSysType
+			}
+			policyAt, err := site.sys.PolicyDBSet(site.ctx, parent, "readonly", tc.userType, false)
+			mustIAM(t, err)
+			key, err := getTokenSigningKey()
+			mustIAM(t, err)
+			cred, err := auth.GetNewCredentialsWithMetadata(map[string]any{
+				parentClaim: parent, expClaim: UTCNow().Add(time.Hour).Unix(),
+			}, key)
+			mustIAM(t, err)
+			cred.ParentUser = parent
+			ctx := withIAMReplicationTime(site.ctx, policyAt.Add(time.Second))
+			credAt, err := site.sys.SetTempUser(ctx, cred.AccessKey, cred, "")
+			mustIAM(t, err)
+
+			// The peer is missing both records from the local status report.
+			c := &globalSiteReplicationSys
+			meta, err := c.SiteReplicationMetaInfo(site.ctx, site.obj, madmin.SRStatusOptions{Users: true, PeerState: true})
+			mustIAM(t, err)
+			info := srStatusInfo{Sites: meta.State.Peers, UserStats: map[string]map[string]srUserStatsSummary{
+				cred.AccessKey: {
+					meta.DeploymentID: {userInfo: srUserInfo{UserInfo: meta.UserInfoMap[cred.AccessKey]}},
+					"remote":          {SRUserStatsSummary: madmin.SRUserStatsSummary{UserInfoMismatch: true}},
+				},
+				parent: {
+					meta.DeploymentID: {userPolicy: srPolicyMapping{SRPolicyMapping: meta.UserPolicies[parent]}},
+					"remote":          {},
+				},
+			}}
+			mustIAM(t, c.healUsers(site.ctx, site.obj, cred.AccessKey, info))
+			mustIAM(t, c.healUserPolicies(site.ctx, site.obj, parent, info))
+
+			site.mu.Lock()
+			defer site.mu.Unlock()
+			if len(site.sent) != 2 {
+				t.Fatalf("sent %d items, want a credential and a policy mapping", len(site.sent))
+			}
+			first, second := site.sent[0], site.sent[1]
+			got := first.STSCredential
+			if first.Type != madmin.SRIAMItemSTSAcc || got == nil || !first.UpdatedAt.Equal(credAt) ||
+				got.AccessKey != cred.AccessKey || got.SecretKey != cred.SecretKey || got.SessionToken != cred.SessionToken || got.ParentUser != parent {
+				t.Fatal("healing did not preserve the STS credential and its revision")
+			}
+			if got.ParentPolicyMapping != "" || first.PolicyMapping != nil {
+				t.Error("credential healing included a parent policy mapping")
+			}
+			mapping := second.PolicyMapping
+			if second.Type != madmin.SRIAMItemPolicyMapping || mapping == nil || !second.UpdatedAt.Equal(policyAt) ||
+				mapping.UserOrGroup != parent || mapping.IsGroup || mapping.UserType != int(tc.userType) || mapping.Policy != "readonly" {
+				t.Error("policy healing did not preserve the parent mapping and its revision")
+			}
+		})
 	}
 }
 
@@ -273,13 +468,15 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 				deleting:    entered,
 				resume:      proceed,
 			}
-			if tc == "peer-bucket-delete" || tc == "heal-bucket-delete" {
+			if tc == "peer-bucket-delete" {
 				setObjectLayer(pausedObj)
 				defer setObjectLayer(site.obj)
 			}
 
 			local := globalDeploymentID()
-			now := UTCNow().Truncate(time.Second)
+			meta, err := readBucketMetadata(site.ctx, site.obj, bucket)
+			mustIAM(t, err)
+			now := meta.Created
 			peers := site.peers(peer.URL)
 			for id, p := range peers {
 				p.ReplicateILMExpiry = true
@@ -288,6 +485,7 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 			c.Lock()
 			c.enabled = true
 			c.state = srState{
+				bucketScope:             "fixture",
 				Name:                    "local",
 				ServiceAccountAccessKey: site.parent.AccessKey,
 				Peers:                   peers,
@@ -295,13 +493,16 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 			}
 			c.Unlock()
 
+			if tc == "delete-bucket-hook" || tc == "heal-bucket-delete" {
+				mustIAM(t, c.deleteSRBucket(site.ctx, site.obj, bucket, nil, false))
+			}
 			done := make(chan error, 1)
 			go func() {
 				switch tc {
 				case "make-bucket-hook":
 					done <- c.MakeBucketHook(site.ctx, bucket, MakeBucketOptions{CreatedAt: now})
 				case "delete-bucket-hook":
-					done <- c.DeleteBucketHook(site.ctx, bucket, true)
+					done <- c.DeleteBucketHook(site.ctx, site.obj, bucket)
 				case "bucket-meta-hook":
 					done <- c.BucketMetaHook(site.ctx, madmin.SRBucketMeta{
 						Type:      madmin.SRBucketMetaTypeTags,
@@ -318,7 +519,7 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 				case "configure-repl":
 					done <- c.PeerBucketConfigureReplHandler(site.ctx, bucket)
 				case "peer-bucket-delete":
-					done <- c.PeerBucketDeleteHandler(site.ctx, bucket, DeleteBucketOptions{Force: true})
+					done <- c.deleteSRBucket(site.ctx, pausedObj, bucket, &srBucketDelete{Scope: "fixture", TargetCreatedAt: now, DeletedAt: now.Add(time.Second)}, false)
 				case "heal-bucket-make":
 					info := srStatusInfo{
 						Sites: site.peers(peer.URL),
@@ -335,12 +536,12 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 						Sites: site.peers(peer.URL),
 						BucketStats: map[string]map[string]srBucketStatsSummary{
 							bucket: {
-								local:    {HasBucket: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{CreatedAt: now.Add(-time.Minute), DeletedAt: now}}},
-								"remote": {HasBucket: false, BucketMarkedDeleted: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{DeletedAt: now.Add(-2 * time.Minute)}}},
+								local:    {BucketMarkedDeleted: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{DeletedAt: now.Add(time.Second)}}},
+								"remote": {HasBucket: true, meta: srBucketMetaInfo{SRBucketInfo: madmin.SRBucketInfo{CreatedAt: now}}},
 							},
 						},
 					}
-					done <- c.healBucket(site.ctx, pausedObj, bucket, info)
+					done <- c.healBucket(site.ctx, site.obj, bucket, info)
 				case "heal-bucket-repl-config":
 					info := srStatusInfo{
 						Sites: site.peers(peer.URL),
@@ -413,7 +614,7 @@ func TestSiteReplicationHealAndHooksReleaseLock(t *testing.T) {
 				t.Fatal("timed out waiting for storage/peer pause point")
 			}
 
-			if c.TryLock() {
+			if trySiteLockWhilePaused(c) {
 				c.state.Name = "mutated-while-in-flight"
 				delete(c.state.Peers, "remote")
 				c.state.UpdatedAt = now.Add(time.Second)

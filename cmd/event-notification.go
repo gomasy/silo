@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -70,10 +71,12 @@ func (evnot *EventNotifier) GetARNList() []string {
 
 // Loads notification policies for all buckets into EventNotifier.
 func (evnot *EventNotifier) set(bucket string, meta BucketMetadata) {
-	config := meta.notificationConfig
-	if config == nil {
+	if meta.notificationConfig == nil {
 		return
 	}
+	// SetRegion rewrites queue ARNs. The resident snapshot is shared with readers.
+	config := *meta.notificationConfig
+	config.QueueList = slices.Clone(config.QueueList)
 	region := globalSite.Region()
 	config.SetRegion(region)
 	if err := config.Validate(region, globalEventNotifier.targetList); err != nil {
@@ -104,10 +107,11 @@ func (evnot *EventNotifier) InitBucketTargets(ctx context.Context, objAPI Object
 
 // AddRulesMap - adds rules map for bucket name.
 func (evnot *EventNotifier) AddRulesMap(bucketName string, rulesMap event.RulesMap) {
+	// Prepare a private copy before taking the lock shared by all buckets.
+	rulesMap = rulesMap.Clone()
+
 	evnot.Lock()
 	defer evnot.Unlock()
-
-	rulesMap = rulesMap.Clone()
 
 	// Do not add for an empty rulesMap.
 	if len(rulesMap) == 0 {
@@ -137,11 +141,18 @@ func (evnot *EventNotifier) RemoveAllBucketTargets() {
 	evnot.targetList.Remove(targetIDSet)
 }
 
+// rulesForBucket returns a read-only snapshot. Updates replace or delete
+// the entire entry, so matching can run without holding the notifier lock.
+func (evnot *EventNotifier) rulesForBucket(bucketName string) event.RulesMap {
+	evnot.RLock()
+	defer evnot.RUnlock()
+
+	return evnot.bucketRulesMap[bucketName]
+}
+
 // Send - sends the event to all registered notification targets
 func (evnot *EventNotifier) Send(args eventArgs) {
-	evnot.RLock()
-	targetIDSet := evnot.bucketRulesMap[args.BucketName].Match(args.EventName, args.Object.Name)
-	evnot.RUnlock()
+	targetIDSet := evnot.rulesForBucket(args.BucketName).Match(args.EventName, args.Object.Name)
 
 	if len(targetIDSet) == 0 {
 		return
@@ -152,6 +163,7 @@ func (evnot *EventNotifier) Send(args eventArgs) {
 }
 
 type eventArgs struct {
+	mirrorReplay bool
 	EventName    event.Name
 	BucketName   string
 	Object       ObjectInfo
@@ -253,7 +265,19 @@ func sendEvent(args eventArgs) {
 	crypto.RemoveInternalEntries(args.Object.UserDefined)
 
 	if globalHTTPListen.NumSubscribers(pubsub.MaskFromMaskable(args.EventName)) > 0 {
-		globalHTTPListen.Publish(args.ToEvent(false))
+		live := args.ToEvent(false)
+		// Explicit local provenance prevents a client-controlled User-Agent
+		// from masquerading as a replay. Older servers omit this field.
+		switch args.EventName {
+		case event.BucketCreated, event.BucketRemoved,
+			event.ObjectCreatedCopy, event.ObjectCreatedPut, event.ObjectCreatedPost, event.ObjectCreatedCompleteMultipartUpload,
+			event.ObjectRemovedDelete, event.ObjectRemovedDeleteMarkerCreated, event.ILMDelMarkerExpirationDelete:
+			live.ResponseElements[mirrorReplayHeader] = "local"
+			if args.mirrorReplay {
+				live.ResponseElements[mirrorReplayHeader] = mirrorReplayActive
+			}
+		}
+		globalHTTPListen.Publish(live)
 	}
 
 	globalEventNotifier.Send(args)

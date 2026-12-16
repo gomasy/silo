@@ -30,6 +30,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -742,6 +743,88 @@ func TestHeadObjectNoQuorum(t *testing.T) {
 	}
 }
 
+type quorumVersionDisk struct {
+	StorageAPI
+	raw     RawFileInfo
+	deleted []string
+}
+
+func (d *quorumVersionDisk) IsOnline() bool { return true }
+
+func (d *quorumVersionDisk) ReadXL(context.Context, string, string, bool) (RawFileInfo, error) {
+	return d.raw, nil
+}
+
+func (d *quorumVersionDisk) DeleteVersion(_ context.Context, _, _ string, fi FileInfo, _ bool, _ DeleteOptions) error {
+	d.deleted = append(d.deleted, fi.VersionID)
+	return nil
+}
+
+func TestGetObjectFileInfoQuorumVersion(t *testing.T) {
+	const object = "object"
+	version := func(sec int64) FileInfo {
+		fi := newFileInfo(object, 6, 2)
+		fi.VersionID, fi.DataDir = mustGetUUID(), mustGetUUID()
+		fi.ModTime, fi.Size = time.Unix(sec, 0).UTC(), 1024
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		return fi
+	}
+	older, newer := version(1), version(2)
+
+	// All drives have the older version. Four matching histories select a
+	// version, but this object's data needs six drives for a successful read.
+	for _, tc := range []struct {
+		name        string
+		newerCopies int
+		readData    bool
+		wantVersion string
+		wantDeletes []string
+	}{
+		{name: "older in quorum", newerCopies: 1, wantVersion: older.VersionID},
+		{name: "newer readable", newerCopies: 8, readData: true, wantVersion: newer.VersionID},
+		{name: "newer dangling", newerCopies: 5, wantDeletes: []string{newer.VersionID}},
+		{name: "newer dangling with data", newerCopies: 5, readData: true, wantDeletes: []string{newer.VersionID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disks := make([]StorageAPI, 8)
+			for i := range disks {
+				var xl xlMetaV2
+				for _, fi := range []FileInfo{older, newer} {
+					if fi.VersionID == newer.VersionID && i < len(disks)-tc.newerCopies {
+						continue
+					}
+					fi.Erasure.Index = fi.Erasure.Distribution[i]
+					if err := xl.AddVersion(fi); err != nil {
+						t.Fatal(err)
+					}
+				}
+				buf, err := xl.AppendTo(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				disks[i] = &quorumVersionDisk{raw: RawFileInfo{Buf: buf}}
+			}
+			er := erasureObjects{
+				setDriveCount: len(disks), defaultParityCount: 2,
+				getDisks: func() []StorageAPI { return disks },
+			}
+			fi, _, _, err := er.getObjectFileInfo(t.Context(), "bucket", object, ObjectOptions{Versioned: true}, tc.readData)
+			if tc.wantVersion == "" {
+				if !isErrObjectNotFound(err) {
+					t.Fatalf("expected object not found after cleanup, got %v", err)
+				}
+			} else if err != nil || fi.VersionID != tc.wantVersion {
+				t.Fatalf("got version %q, err %v, want %q", fi.VersionID, err, tc.wantVersion)
+			}
+			for i, disk := range disks {
+				if got := disk.(*quorumVersionDisk).deleted; !slices.Equal(got, tc.wantDeletes) {
+					t.Errorf("drive %d deleted %q, want %q", i, got, tc.wantDeletes)
+				}
+			}
+		})
+	}
+}
+
 func TestPutObjectNoQuorum(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -938,6 +1021,85 @@ func TestPutObjectSmallInlineData(t *testing.T) {
 	gr.Close()
 	if !bytes.Equal(output.Bytes(), bigData) {
 		t.Fatalf("Corrupted data found")
+	}
+}
+
+func TestDataWriteInlineMetadata(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	// With a zero inline threshold only the empty object is inlined.
+	setTestStandardParity(t, 2)
+	const note = "x-amz-meta-note"
+	source := putConsistencyObject(t, z, bucket, "empty", 0, "", ObjectOptions{
+		UserDefined: map[string]string{note: "keep"},
+	})
+	if !source.Inlined {
+		t.Fatal("empty PUT did not set its inline marker")
+	}
+
+	opts := ObjectOptions{UserDefined: source.UserDefined}
+	putConsistencyObject(t, z, bucket, "external", 0, "data", opts)
+	id, parts := multipartConditionUpload(t, z, bucket, "multipart", 0, opts)
+	staged, _, err := set.checkUploadIDExists(ctx, bucket, "multipart", id, false)
+	if err != nil || staged.InlineData() || staged.Metadata[note] != "keep" {
+		t.Fatalf("staged upload: inline=%v note=%q err=%v", staged.InlineData(), staged.Metadata[note], err)
+	}
+	// A pending upload initiated before an upgrade can still have the marker.
+	rewriteMultipartIdentity(t, set, bucket, "multipart", id, func(metadata map[string]string) {
+		metadata[ReservedMetadataPrefixLower+"inline-data"] = "true"
+	})
+	if _, err := z.CompleteMultipartUpload(ctx, bucket, "multipart", id, parts, ObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !(FileInfo{Metadata: source.UserDefined}).InlineData() {
+		t.Fatal("data write cleared the caller's inline marker")
+	}
+	for _, key := range []string{"external", "multipart"} {
+		for i, disk := range set.getDisks() {
+			fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+			if err != nil || fi.InlineData() || fi.Metadata[note] != "keep" {
+				t.Fatalf("%s disk %d: inline=%v note=%q err=%v", key, i, fi.InlineData(), fi.Metadata[note], err)
+			}
+		}
+	}
+}
+
+func TestHealLegacyMultipartLayout(t *testing.T) {
+	ctx := t.Context()
+	z, set, bucket := multipartListingFixture(t)
+	setTestStandardParity(t, 2)
+	const key = "multipart"
+	disks, swap := installListingDiskSwitch(set)
+	defer swap(disks)
+	offline := slices.Clone(disks)
+	offline[0] = nil
+	swap(offline)
+	parts := []string{strings.Repeat("a", globalMinPartSize), "tail"}
+	migrationTestObject(t, z, bucket, key, 0, true, parts, ObjectOptions{Speedtest: true})
+	swap(disks)
+
+	// Model an older copy whose metadata kept the source layout. The
+	// returning drive must receive both parts as independently readable files.
+	for _, disk := range disks[1:] {
+		fi, err := disk.ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fi.SetInlineData()
+		if err := disk.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := set.HealObject(ctx, bucket, key, "", madmin.HealOpts{ScanMode: madmin.HealDeepScan}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := disks[0].ReadVersion(ctx, "", bucket, key, "", ReadOptions{})
+	if err != nil || fi.InlineData() || len(fi.Parts) != len(parts) {
+		t.Fatalf("repaired layout: inline=%v parts=%d err=%v", fi.InlineData(), len(fi.Parts), err)
+	}
+	resp, err := disks[0].VerifyFile(ctx, bucket, key, fi)
+	if err != nil || resp == nil || !slices.Equal(resp.Results, []int{checkPartSuccess, checkPartSuccess}) {
+		t.Fatalf("repaired parts: %v, %v", resp, err)
 	}
 }
 
@@ -1511,7 +1673,9 @@ func TestRenameDataSurvivesConcurrentEmptyDirCleanup(t *testing.T) {
 				fi.ModTime = time.Now().UTC()
 				fi.Size = 1
 				fi.AddObjectPart(1, "", 1, 1, fi.ModTime, nil, nil)
-				_, err := s.RenameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{})
+				// Inject a filesystem race below the drive guard. Normal
+				// same-key publications now serialize before reaching this code.
+				_, err := s.renameData(context.Background(), minioMetaTmpBucket, mustGetUUID(), fi, bucket, object, RenameOptions{})
 				if _, serr := os.Stat(tr.Path); !os.IsNotExist(serr) {
 					err = fmt.Errorf("late RenameData left %s (%v, rename error %v)", tr.Path, serr, err)
 				} else if errors.Is(err, errFileNotFound) {

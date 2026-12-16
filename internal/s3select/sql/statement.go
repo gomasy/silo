@@ -30,6 +30,10 @@ var errBadLimitSpecified = errors.New("Limit value must be a positive integer")
 
 const (
 	baseTableName = "s3object"
+
+	// MaxRecordSize is the byte limit for a result record, also checked
+	// after serialization to account for quoting and delimiters.
+	MaxRecordSize = 1 << 20
 )
 
 // SelectStatement is the top level parsed and analyzed structure
@@ -54,7 +58,7 @@ type SelectStatement struct {
 // and analyzes it.
 func ParseSelectStatement(s string) (stmt SelectStatement, err error) {
 	var selectAST Select
-	err = SQLParser.ParseString(s, &selectAST)
+	err = parseSelect(s, &selectAST)
 	if err != nil {
 		err = errQueryParseFailure(err)
 		return stmt, err
@@ -151,11 +155,27 @@ func parseLimit(v *LitValue) (int64, error) {
 	}
 }
 
+// ExpandRootArray selects rows from a JSON DOCUMENT root array. Without
+// an explicit wildcard the root value retains its single-column form.
+func (e *SelectStatement) ExpandRootArray() bool {
+	path := e.selectAST.From.Table.PathExpr
+	return len(path) > 0 && path[0].ArrayWildcard
+}
+
 // EvalFrom evaluates the From clause on the input record. It only
 // applies to JSON input data format (currently).
 func (e *SelectStatement) EvalFrom(format string, input Record) ([]*Record, error) {
 	if !e.selectAST.From.HasKeypath() {
 		return []*Record{&input}, nil
+	}
+	path := e.selectAST.From.Table.PathExpr[1:]
+	// S3Object[*][*] names the document and then its elements. The
+	// document reader has already iterated the root array in this case.
+	if row, ok := input.(interface{ RootArrayElement() bool }); ok && row.RootArrayElement() && path[0].ArrayWildcard {
+		path = path[1:]
+		if len(path) == 0 {
+			return []*Record{&input}, nil
+		}
 	}
 	_, rawVal := input.Raw()
 
@@ -164,7 +184,7 @@ func (e *SelectStatement) EvalFrom(format string, input Record) ([]*Record, erro
 	}
 	switch rec := rawVal.(type) {
 	case jstream.KVS:
-		txedRec, _, err := jsonpathEval(e.selectAST.From.Table.PathExpr[1:], rec)
+		txedRec, _, err := jsonpathEval(path, rec)
 		if err != nil {
 			return nil, err
 		}
@@ -195,7 +215,7 @@ func (e *SelectStatement) EvalFrom(format string, input Record) ([]*Record, erro
 
 		return []*Record{&input}, nil
 	case simdjson.Object:
-		txedRec, _, err := jsonpathEval(e.selectAST.From.Table.PathExpr[1:], rec)
+		txedRec, _, err := jsonpathEval(path, rec)
 		if err != nil {
 			return nil, err
 		}
@@ -313,10 +333,17 @@ func (e *SelectStatement) Eval(input, output Record) (Record, error) {
 		return input.Clone(output), nil
 	}
 
+	remaining := MaxRecordSize
 	for i, expr := range e.selectAST.Expression.Expressions {
 		v, err := expr.evalNode(input, e.tableAlias)
 		if err != nil {
 			return nil, err
+		}
+
+		// Set may copy or encode the value, so check it first.
+		remaining = v.consumeRecordBytes(remaining)
+		if remaining < 0 {
+			return nil, ErrOverMaxRecordSize
 		}
 
 		// Pick output column names

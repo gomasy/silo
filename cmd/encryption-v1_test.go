@@ -20,13 +20,18 @@ package cmd
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/hex"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	humanize "github.com/dustin/go-humanize"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio/internal/crypto"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/kms"
 	"github.com/minio/sio"
 )
 
@@ -119,6 +124,21 @@ var decryptObjectMetaTests = []struct {
 		request: &http.Request{Header: http.Header{xhttp.AmzServerSideEncryptionCustomerAlgorithm: []string{xhttp.AmzEncryptionAES}}},
 		expErr:  errObjectTampered,
 	},
+	{
+		info:    ObjectInfo{IsDir: true, UserDefined: map[string]string{crypto.MetaSealedKeySSEC: ""}},
+		request: &http.Request{Method: http.MethodGet},
+		expErr:  errEncryptedObject,
+	},
+	{
+		info:    ObjectInfo{IsDir: true, UserDefined: map[string]string{crypto.MetaSealedKeyS3: ""}},
+		request: &http.Request{Method: http.MethodHead},
+		expErr:  nil,
+	},
+	{
+		info:    ObjectInfo{IsDir: true},
+		request: &http.Request{Method: http.MethodGet, Header: http.Header{xhttp.AmzServerSideEncryptionCustomerAlgorithm: []string{xhttp.AmzEncryptionAES}}},
+		expErr:  nil,
+	},
 }
 
 func TestDecryptObjectInfo(t *testing.T) {
@@ -201,6 +221,151 @@ func TestDecryptETag(t *testing.T) {
 			if etag != test.ETag {
 				t.Fatalf("Test %d: ETag mismatch: got %s - want %s", i, etag, test.ETag)
 			}
+		}
+	}
+}
+
+func TestDecryptETagFormatting(t *testing.T) {
+	const digest = "916516b396f0f4d4f2a0e7177557bec4"
+	for _, tt := range []struct {
+		stored string
+		want   string
+	}{
+		{"", ""},
+		{"opaque", "opaque"},
+		{digest[:31], digest[:31]},
+		{digest, digest},
+		{"a" + digest, digest},
+		{strings.Repeat("ab", 32) + digest, digest},
+	} {
+		if got := tryDecryptETag(nil, tt.stored, false); got != tt.want {
+			t.Errorf("part ETag %q: got %q, want %q", tt.stored, got, tt.want)
+		}
+		for _, field := range []string{crypto.MetaSealedKeySSEC, crypto.MetaSealedKeyKMS} {
+			obj := ObjectInfo{ETag: tt.stored, UserDefined: map[string]string{field: ""}}
+			if got := getDecryptedETag(nil, obj, false); got != tt.want {
+				t.Errorf("%s object ETag %q: got %q, want %q", field, tt.stored, got, tt.want)
+			}
+		}
+	}
+
+	multipart := ObjectInfo{
+		ETag:        digest + "-2",
+		UserDefined: crypto.CreateMultipartMetadata(map[string]string{crypto.MetaSealedKeySSEC: ""}),
+	}
+	if got := getDecryptedETag(nil, multipart, false); got != multipart.ETag {
+		t.Errorf("multipart object ETag: got %q, want %q", got, multipart.ETag)
+	}
+}
+
+func TestDecryptETagsWithoutKeys(t *testing.T) {
+	const digest = "916516b396f0f4d4f2a0e7177557bec4"
+	sealed := strings.Repeat("ab", 32) + digest
+	ssec := map[string]string{crypto.MetaSealedKeySSEC: ""}
+	s3 := map[string]string{crypto.MetaSealedKeyS3: ""}
+	objects := []ObjectInfo{
+		{Name: "unknown-size", Size: 31, ETag: sealed, UserDefined: ssec},
+		{Name: "opaque-tag", Size: 40, ETag: "unavailable", UserDefined: s3},
+		{Name: "customer-key", Size: 42, ETag: sealed, UserDefined: ssec},
+		{Name: "legacy", Size: 43, ETag: digest + "-1", UserDefined: s3},
+		{Name: "plain", Size: 44, ETag: digest},
+	}
+
+	if err := DecryptETags(t.Context(), nil, objects); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []struct {
+		size int64
+		tag  string
+	}{
+		{31, digest},
+		{8, "unavailable"},
+		{10, digest},
+		{11, digest + "-1"},
+		{44, digest},
+	} {
+		if got := objects[i]; got.Size != want.size || got.ETag != want.tag {
+			t.Errorf("%s: got (%d, %q), want (%d, %q)", got.Name, got.Size, got.ETag, want.size, want.tag)
+		}
+	}
+}
+
+func TestDecryptETagsSSES3(t *testing.T) {
+	k, err := kms.NewBuiltin("list-key", bytes.Repeat([]byte{42}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := []byte("0123456789abcdef")
+	newObject := func(name string) ObjectInfo {
+		t.Helper()
+		dek, err := k.GenerateKey(t.Context(), &kms.GenerateKeyRequest{AssociatedData: kms.Context{"bucket": "bucket/" + name}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := crypto.GenerateKey(dek.Plaintext, nil)
+		sealed := key.Seal(dek.Plaintext, crypto.GenerateIV(nil), crypto.S3.String(), "bucket", name)
+		return ObjectInfo{
+			Bucket: "bucket", Name: name, Size: 42,
+			UserDefined: crypto.S3.CreateMetadata(nil, dek.KeyID, dek.Ciphertext, sealed),
+			ETag:        hex.EncodeToString(key.SealETag(digest)),
+		}
+	}
+
+	first, middle, last := newObject("first"), newObject("middle"), newObject("last")
+	if err := DecryptETags(t.Context(), nil, []ObjectInfo{last}); err == nil {
+		t.Fatal("expected an error when the required KMS is unavailable")
+	}
+
+	// The first tag needs a key but cannot be decrypted with it.
+	// The middle tag needs no key. The last must still use its own.
+	first.ETag = last.ETag
+	middle.ETag = "unavailable"
+	objects := []ObjectInfo{first, middle, last}
+	if err := DecryptETags(t.Context(), k, objects); err != nil {
+		t.Fatal(err)
+	}
+	if got := objects[0]; got.Size != 10 || got.ETag != first.ETag {
+		t.Errorf("first: got (%d, %q), want (10, %q)", got.Size, got.ETag, first.ETag)
+	}
+	if got := objects[1]; got.Size != 10 || got.ETag != middle.ETag {
+		t.Errorf("middle: got (%d, %q), want (10, %q)", got.Size, got.ETag, middle.ETag)
+	}
+	if got, want := objects[2], hex.EncodeToString(digest); got.Size != 10 || got.ETag != want {
+		t.Errorf("last: got (%d, %q), want (10, %q)", got.Size, got.ETag, want)
+	}
+}
+
+func TestDecryptBlocksReaderRead(t *testing.T) {
+	var key crypto.ObjectKey
+	var encrypted bytes.Buffer
+	r := DecryptBlocksReader{reader: &encrypted, objectEncryptionKey: key[:]}
+	for i, part := range []string{"abcd", "ef", "ghij"} {
+		n, err := encrypted.ReadFrom(crypto.EncryptMultiPart(strings.NewReader(part), i+1, key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.parts = append(r.parts, ObjectPartInfo{Number: i + 1, Size: n})
+	}
+	if err := r.buildDecrypter(r.parts[0].Number); err != nil {
+		t.Fatal(err)
+	}
+	// Allow short reads within the first part as well as across parts.
+	r.decrypter = iotest.OneByteReader(r.decrypter)
+
+	for i, tt := range []struct {
+		size int
+		want string
+		err  error
+	}{
+		{2, "a", nil},
+		{8, "bcdef", nil},
+		{2, "gh", nil},
+		{4, "ij", io.EOF},
+	} {
+		buf := make([]byte, tt.size)
+		n, err := r.Read(buf)
+		if n != len(tt.want) || err != tt.err || string(buf[:n]) != tt.want {
+			t.Fatalf("read %d: got (%d, %q, %v), want (%d, %q, %v)", i, n, buf[:n], err, len(tt.want), tt.want, tt.err)
 		}
 	}
 }

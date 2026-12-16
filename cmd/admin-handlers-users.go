@@ -38,6 +38,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/config/dns"
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
 	xldap "github.com/pgsty/silo-pkg/v3/ldap"
@@ -230,7 +231,9 @@ func (a adminAPIHandlers) GetUserInfo(w http.ResponseWriter, r *http.Request) {
 func (a adminAPIHandlers) UpdateGroupMembers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.AddUserToGroupAdminAction)
+	// Require a membership permission before reading the body. The decoded
+	// operation determines which permission to enforce below.
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.AddUserToGroupAdminAction, policy.RemoveUserFromGroupAdminAction)
 	if objectAPI == nil {
 		return
 	}
@@ -245,6 +248,16 @@ func (a adminAPIHandlers) UpdateGroupMembers(w http.ResponseWriter, r *http.Requ
 	err = json.Unmarshal(data, &updReq)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
+		return
+	}
+
+	var action policy.AdminAction = policy.AddUserToGroupAdminAction
+	if updReq.IsRemove {
+		// This also covers deleting an empty group when no members are named.
+		action = policy.RemoveUserFromGroupAdminAction
+	}
+	if !adminActionAllowed(r, cred, logger.GetReqInfo(ctx).Owner, action, "") {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
 		return
 	}
 
@@ -547,6 +560,12 @@ func (a adminAPIHandlers) AddUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The signing credential may have changed while we read the request.
+	if !globalIAMSys.isCredentialCurrent(ctx, cred) {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+
 	updatedAt, err := globalIAMSys.CreateUser(ctx, accessKey, ureq)
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -729,13 +748,13 @@ func (a adminAPIHandlers) AddServiceAccount(w http.ResponseWriter, r *http.Reque
 	} else if globalIAMSys.LDAPConfig.Enabled() {
 		// In case of LDAP we need to resolve the targetUser to a DN and
 		// query their groups:
-		opts.claims[ldapUserN] = targetUser // simple username
-		var lookupResult *xldap.DNSearchResult
+		var lookupResult *idldap.User
 		lookupResult, targetGroups, err = globalIAMSys.LDAPConfig.LookupUserDN(targetUser)
 		if err != nil {
 			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 			return
 		}
+		opts.claims[ldapUserN] = lookupResult.Username
 		targetUser = lookupResult.NormDN
 		opts.claims[ldapUser] = targetUser // username DN
 		opts.claims[ldapActualUser] = lookupResult.ActualDN
@@ -1378,58 +1397,6 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Set prefix value for "s3:prefix" policy conditionals.
-	r.Header.Set("prefix", "")
-
-	// Set delimiter value for "s3:delimiter" policy conditionals.
-	r.Header.Set("delimiter", SlashSeparator)
-
-	// Check if we are asked to return prefix usage
-	enablePrefixUsage := r.Form.Get("prefix-usage") == "true"
-
-	isAllowedAccess := func(bucketName string) (rd, wr bool) {
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.ListBucketAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			rd = true
-		}
-
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.GetBucketLocationAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			rd = true
-		}
-
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.PutObjectAction,
-			BucketName:      bucketName,
-			ConditionValues: getConditionValues(r, "", cred),
-			IsOwner:         owner,
-			ObjectName:      "",
-			Claims:          cred.Claims,
-		}) {
-			wr = true
-		}
-
-		return rd, wr
-	}
-
 	// If etcd, dns federation configured list buckets from etcd.
 	var err error
 	var buckets []BucketInfo
@@ -1525,8 +1492,31 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 		Policy:      buf,
 	}
 
+	conditions := getConditionValues(r, "", cred)
+	var prefixConditions map[string][]string
+	if r.Form.Get("prefix-usage") == "true" {
+		// Prefix usage lists all top-level prefixes, independent of any
+		// list parameters on the account info request.
+		prefixConditions = maps.Clone(conditions)
+		prefixConditions["prefix"] = []string{""}
+		prefixConditions["delimiter"] = []string{SlashSeparator}
+		delete(prefixConditions, "max-keys")
+	}
+
 	for _, bucket := range buckets {
-		rd, wr := isAllowedAccess(bucket.Name)
+		allowed := func(action policy.Action, values map[string][]string) bool {
+			return globalIAMSys.IsAllowed(policy.Args{
+				AccountName:     cred.AccessKey,
+				Groups:          cred.Groups,
+				Action:          action,
+				BucketName:      bucket.Name,
+				ConditionValues: values,
+				IsOwner:         owner,
+				Claims:          cred.Claims,
+			})
+		}
+		rd := allowed(policy.ListBucketAction, conditions) || allowed(policy.GetBucketLocationAction, conditions)
+		wr := allowed(policy.PutObjectAction, conditions)
 		if rd || wr {
 			// Fetch the data usage of the current bucket
 			bui := globalBucketQuotaSys.GetBucketUsageInfo(ctx, bucket.Name)
@@ -1535,16 +1525,31 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 			objectsHist := bui.ObjectSizesHistogram
 			versionsHist := bui.ObjectVersionsHistogram
 
-			// Fetch the prefix usage of the current bucket
 			var prefixUsage map[string]uint64
-			if enablePrefixUsage {
+			if prefixConditions != nil && allowed(policy.ListBucketAction, prefixConditions) {
 				prefixUsage, _ = loadPrefixUsageFromBackend(ctx, objectAPI, bucket.Name)
 			}
 
-			lcfg, _ := globalBucketObjectLockSys.Get(bucket.Name)
-			quota, _ := globalBucketQuotaSys.Get(ctx, bucket.Name)
-			rcfg, _, _ := globalBucketMetadataSys.GetReplicationConfig(ctx, bucket.Name)
-			tcfg, _, _ := globalBucketMetadataSys.GetTaggingConfig(bucket.Name)
+			// Bucket visibility and each configuration read are separate decisions.
+			details := &madmin.BucketDetails{}
+			if allowed(policy.GetBucketVersioningAction, conditions) {
+				details.Versioning = globalBucketVersioningSys.Enabled(bucket.Name)
+				details.VersioningSuspended = globalBucketVersioningSys.Suspended(bucket.Name)
+			}
+			if allowed(policy.GetReplicationConfigurationAction, conditions) {
+				cfg, _, _ := globalBucketMetadataSys.GetReplicationConfig(ctx, bucket.Name)
+				details.Replication = cfg != nil
+			}
+			if allowed(policy.GetBucketObjectLockConfigurationAction, conditions) {
+				cfg, _ := globalBucketObjectLockSys.Get(bucket.Name)
+				details.Locking = cfg.LockEnabled
+			}
+			if allowed(policy.GetBucketQuotaAdminAction, conditions) {
+				details.Quota, _ = globalBucketQuotaSys.Get(ctx, bucket.Name)
+			}
+			if allowed(policy.GetBucketTaggingAction, conditions) {
+				details.Tagging, _, _ = globalBucketMetadataSys.GetTaggingConfig(bucket.Name)
+			}
 
 			acctInfo.Buckets = append(acctInfo.Buckets, madmin.BucketAccessInfo{
 				Name:                    bucket.Name,
@@ -1554,14 +1559,7 @@ func (a adminAPIHandlers) AccountInfoHandler(w http.ResponseWriter, r *http.Requ
 				ObjectSizesHistogram:    objectsHist,
 				ObjectVersionsHistogram: versionsHist,
 				PrefixUsage:             prefixUsage,
-				Details: &madmin.BucketDetails{
-					Versioning:          globalBucketVersioningSys.Enabled(bucket.Name),
-					VersioningSuspended: globalBucketVersioningSys.Suspended(bucket.Name),
-					Replication:         rcfg != nil,
-					Locking:             lcfg.LockEnabled,
-					Quota:               quota,
-					Tagging:             tcfg,
-				},
+				Details:                 details,
 				Access: madmin.AccountAccess{
 					Read:  rd,
 					Write: wr,
@@ -1901,12 +1899,64 @@ func (a adminAPIHandlers) SetPolicyForUserOrGroup(w http.ResponseWriter, r *http
 	}))
 }
 
+// validatePolicyMappingReq accepts any of the mapping permissions unless a
+// local policy explicitly denies one. Other admin operations (such as reading
+// pool status) can have independent grants and keep validateAdminReq semantics.
+func validatePolicyMappingReq(ctx context.Context, w http.ResponseWriter, r *http.Request, actions ...policy.AdminAction) (ObjectLayer, auth.Credentials) {
+	objectAPI, cred := validateAdminReq(ctx, w, r, actions...)
+	// Signature validation records ownership in the request context.
+	// Plugins return only a boolean per action and own the entire decision.
+	if objectAPI == nil || logger.GetReqInfo(ctx).Owner || newGlobalAuthZPluginFn() != nil {
+		return objectAPI, cred
+	}
+	if policyMappingDenied(r, cred, actions) {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return nil, auth.Credentials{}
+	}
+	return objectAPI, cred
+}
+
+func policyMappingDenied(r *http.Request, cred auth.Credentials, actions []policy.AdminAction) bool {
+	// Check the resolved policies directly. IAMSys.IsAllowed requires a
+	// positive session grant even in DenyOnly mode.
+	sets, err := globalIAMSys.resolveCredentialPolicySets(cred, false)
+	if err != nil {
+		iamLogIf(r.Context(), err)
+		return true
+	}
+	if len(sets) == 0 {
+		return true
+	}
+	args := policy.Args{
+		Groups:          cred.Groups,
+		ConditionValues: getConditionValues(r, "", cred),
+		Claims:          cred.Claims,
+		DenyOnly:        true,
+	}
+	for i, policies := range sets {
+		args.AccountName = cred.AccessKey
+		// Match IsAllowedServiceAccount for the parent's mapped policies.
+		if i == 0 && !cred.IsTemp() && cred.IsServiceAccount() {
+			args.AccountName = cred.ParentUser
+		}
+		for _, p := range policies {
+			for _, action := range actions {
+				args.Action = policy.Action(action)
+				if !p.IsAllowed(args) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ListPolicyMappingEntities - GET /minio/admin/v3/idp/builtin/policy-entities?policy=xxx&user=xxx&group=xxx
 func (a adminAPIHandlers) ListPolicyMappingEntities(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// Check authorization.
-	objectAPI, cred := validateAdminReq(ctx, w, r,
+	objectAPI, cred := validatePolicyMappingReq(ctx, w, r,
 		policy.ListGroupsAdminAction, policy.ListUsersAdminAction, policy.ListUserPoliciesAdminAction)
 	if objectAPI == nil {
 		return
@@ -1945,7 +1995,7 @@ func (a adminAPIHandlers) ListPolicyMappingEntities(w http.ResponseWriter, r *ht
 func (a adminAPIHandlers) AttachDetachPolicyBuiltin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	objectAPI, cred := validateAdminReq(ctx, w, r, policy.UpdatePolicyAssociationAction,
+	objectAPI, cred := validatePolicyMappingReq(ctx, w, r, policy.UpdatePolicyAssociationAction,
 		policy.AttachPolicyAdminAction)
 	if objectAPI == nil {
 		return
@@ -2052,25 +2102,23 @@ func (a adminAPIHandlers) RevokeTokens(w http.ResponseWriter, r *http.Request) {
 	tokenRevokeType := r.Form.Get("tokenRevokeType")
 	fullRevoke := r.Form.Get("fullRevoke") == "true"
 	isTokenSelfRevoke := user == ""
-	if !isTokenSelfRevoke {
-		var err error
-		user, err = getUserWithProvider(ctx, userProvider, user, false)
-		if err != nil {
-			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
-			return
-		}
-	}
-
-	if (user != "" && tokenRevokeType == "" && !fullRevoke) || (tokenRevokeType != "" && fullRevoke) {
+	if (!isTokenSelfRevoke && tokenRevokeType == "" && !fullRevoke) || (tokenRevokeType != "" && fullRevoke) {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
 		return
+	}
+
+	// Resolve aliases to recognize an explicit self-revoke. Only callers
+	// allowed to revoke for other users may see a lookup error.
+	var lookupErr error
+	if !isTokenSelfRevoke {
+		user, lookupErr = getUserWithProvider(ctx, userProvider, user, false)
 	}
 
 	parentUser := cred.AccessKey
 	if cred.ParentUser != "" {
 		parentUser = cred.ParentUser
 	}
-	isSelfTarget := isTokenSelfRevoke || user == parentUser
+	isSelfTarget := isTokenSelfRevoke || (lookupErr == nil && user == parentUser)
 	if !isAllowedServiceAccountAction(cred, policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
@@ -2081,6 +2129,10 @@ func (a adminAPIHandlers) RevokeTokens(w http.ResponseWriter, r *http.Request) {
 		DenyOnly:        isSelfTarget,
 	}) {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAccessDenied), r.URL)
+		return
+	}
+	if lookupErr != nil {
+		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, lookupErr), r.URL)
 		return
 	}
 	if isSelfTarget {
@@ -2363,8 +2415,7 @@ func (a adminAPIHandlers) ExportIAM(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case allGroupsFile:
-			groups := make(map[string]GroupInfo)
-			err := globalIAMSys.store.loadGroups(ctx, groups)
+			groups, err := globalIAMSys.store.groupsForExport(ctx)
 			if err != nil {
 				writeErrorResponse(ctx, w, exportError(ctx, err, iamFile, ""), r.URL)
 				return
@@ -2480,13 +2531,13 @@ func (a adminAPIHandlers) importIAM(w http.ResponseWriter, r *http.Request, apiV
 	ctx := r.Context()
 
 	// Validate signature, permissions and get current object layer instance.
-	objectAPI, _ := validateAdminReq(ctx, w, r, policy.ImportIAMAction)
+	objectAPI, cred := validateAdminReq(ctx, w, r, policy.ImportIAMAction)
 	if objectAPI == nil || globalNotificationSys == nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrServerNotInitialized), r.URL)
 		return
 	}
 
-	data, err := io.ReadAll(r.Body)
+	data, err := io.ReadAll(requestBodyStream(r))
 	if err != nil {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrInvalidRequest), r.URL)
 		return
@@ -2695,27 +2746,38 @@ func (a adminAPIHandlers) importIAM(w http.ResponseWriter, r *http.Request, apiV
 						}
 					}
 				}
-				// service account access key cannot have space characters
-				// beginning and end of the string.
-				if hasSpaceBE(svcAcctReq.AccessKey) {
+				if hasSpaceBE(svcAcctReq.AccessKey) || hasSpaceBE(user) {
 					writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrAdminResourceInvalidArgument), r.URL)
 					return
 				}
-				updateReq := true
-				_, _, err = globalIAMSys.GetServiceAccount(ctx, svcAcctReq.AccessKey)
-				if err != nil {
-					if !errors.Is(err, errNoSuchServiceAccount) {
-						writeErrorResponseJSON(ctx, w, importError(ctx, err, allSvcAcctsFile, user), r.URL)
-						return
-					}
-					updateReq = false
+				// The archive key identifies the account throughout import.
+				// Older entries may omit the redundant access key.
+				if !isCanonicalIAMAccessKey(user) || user == siteReplicatorSvcAcc ||
+					(svcAcctReq.AccessKey != "" && svcAcctReq.AccessKey != user) {
+					failed.ServiceAccounts = append(failed.ServiceAccounts, madmin.IAMErrEntity{Name: user, Error: errIAMActionNotAllowed})
+					continue
 				}
-				if updateReq {
-					// If the service account exists, we remove it to ensure a
-					// clean import.
-					err := globalIAMSys.DeleteServiceAccount(ctx, svcAcctReq.AccessKey, true)
-					if err != nil {
-						delErr := fmt.Errorf("failed to delete existing service account (%s) before importing it: %w", svcAcctReq.AccessKey, err)
+
+				existing, _, err := globalIAMSys.GetServiceAccount(ctx, user)
+				if err != nil && !errors.Is(err, errNoSuchServiceAccount) {
+					writeErrorResponseJSON(ctx, w, importError(ctx, err, allSvcAcctsFile, user), r.URL)
+					return
+				}
+				// A replacement must be authorized for both the old and new parent.
+				if (svcAcctReq.Parent == globalActiveCred.AccessKey || existing.ParentUser == globalActiveCred.AccessKey) &&
+					newGlobalAuthZPluginFn() == nil && !canManageRootCredentials(cred) {
+					failed.ServiceAccounts = append(failed.ServiceAccounts, madmin.IAMErrEntity{Name: user, Error: errIAMActionNotAllowed})
+					continue
+				}
+				if err == nil {
+					// Bind removal to the parent we just authorized.
+					deleteCtx := context.WithValue(ctx, iamImportParentKey{}, existing.ParentUser)
+					if err := globalIAMSys.DeleteServiceAccount(deleteCtx, user, true); err != nil {
+						if errors.Is(err, errIAMActionNotAllowed) {
+							failed.ServiceAccounts = append(failed.ServiceAccounts, madmin.IAMErrEntity{Name: user, Error: errIAMActionNotAllowed})
+							continue
+						}
+						delErr := fmt.Errorf("failed to delete existing service account (%s) before importing it: %w", user, err)
 						writeErrorResponseJSON(ctx, w, importError(ctx, delErr, allSvcAcctsFile, user), r.URL)
 						return
 					}
@@ -2990,6 +3052,11 @@ func commonAddServiceAccount(r *http.Request, ldap bool) (context.Context, auth.
 		return ctx, auth.Credentials{}, newServiceAccountOpts{}, madmin.AddServiceAccountReq{}, "", errorCodes.ToAPIErr(s3Err)
 	}
 
+	if r.ContentLength < 0 || r.ContentLength > maxEConfigJSONSize {
+		return ctx, auth.Credentials{}, newServiceAccountOpts{}, madmin.AddServiceAccountReq{}, "", errorCodes.ToAPIErr(ErrAdminConfigTooLarge)
+	}
+	setVerifiedBodyLimit(r, maxEConfigJSONSize)
+
 	password := cred.SecretKey
 	reqBytes, err := madmin.DecryptData(password, io.LimitReader(r.Body, r.ContentLength))
 	if err != nil {
@@ -3034,6 +3101,7 @@ func commonAddServiceAccount(r *http.Request, ldap bool) (context.Context, auth.
 		name:        createReq.Name,
 		description: description,
 		expiration:  createReq.Expiration,
+		issuer:      &cred,
 		claims:      make(map[string]any),
 	}
 

@@ -77,6 +77,30 @@ var altValueBuilders = []func() *Value{
 	},
 }
 
+func TestValueConsumeRecordBytes(t *testing.T) {
+	v := FromArray([]Value{
+		*FromString("é"),
+		*FromArray([]Value{*FromBytes([]byte("abc")), *FromInt(1)}),
+	})
+	// Four array slots and five bytes of variable-length data.
+	if got := v.consumeRecordBytes(9); got != 0 {
+		t.Fatalf("remaining bytes = %d, want 0", got)
+	}
+	if got := v.consumeRecordBytes(8); got >= 0 {
+		t.Fatalf("expected insufficient space, got %d bytes left", got)
+	}
+}
+
+func TestInEvaluatesAfterMatch(t *testing.T) {
+	stmt, err := ParseSelectStatement("SELECT 1 FROM S3Object WHERE 1 IN (1, 1 / 0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.isPassingWhereClause(nil); err != errArithDivideByZero {
+		t.Fatalf("expected division error after match, got %v", err)
+	}
+}
+
 func TestValue_SameTypeAs(t *testing.T) {
 	type fields struct {
 		a, b Value
@@ -679,5 +703,59 @@ func TestValue_bytesToBool(t *testing.T) {
 				t.Errorf("bytesToBool() gotOk = %v, want %v", gotOk, tt.wantOk)
 			}
 		})
+	}
+}
+
+func TestValue_MarshalJSON(t *testing.T) {
+	raw := FromBytes([]byte(`{ "text": "a & b" }`))
+	nested := FromArray([]Value{*FromBool(true), *FromArray(nil), *FromArray([]Value{}), *raw})
+	array := FromArray([]Value{*FromInt(2), *FromNull(), *nested, *FromString("<end>")})
+	for _, tc := range []struct {
+		value *Value
+		want  string
+	}{
+		{raw, `{ "text": "a & b" }`},
+		{FromArray(nil), `null`},
+		{FromArray([]Value{}), `[]`},
+		{array, `[2,null,[true,null,[],{"text":"a \u0026 b"}],"\u003cend\u003e"]`},
+	} {
+		got, err := tc.value.MarshalJSON()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != tc.want {
+			t.Errorf("got %s, want %s", got, tc.want)
+		}
+	}
+}
+
+func TestValue_MarshalJSONError(t *testing.T) {
+	for _, v := range []*Value{FromBytes(nil), FromBytes([]byte("1 2")), FromFloat(math.Inf(1))} {
+		inner := FromArray([]Value{*v})
+		array := FromArray([]Value{*FromInt(1), *inner})
+		if got, err := array.MarshalJSON(); err == nil || got != nil {
+			t.Errorf("expected an error and no partial JSON for %s, got %s, %v", v.Repr(), got, err)
+		}
+	}
+}
+
+func TestValue_MarshalJSONAllocations(t *testing.T) {
+	// Extra brackets may grow the output slice, but each array should
+	// share it with its parent.
+	const levels = 16
+	flat := FromArray([]Value{*FromString("item")})
+	nested := flat
+	for range levels {
+		nested = FromArray([]Value{*nested})
+	}
+	allocs := func(v *Value) float64 {
+		return testing.AllocsPerRun(50, func() {
+			if _, err := v.MarshalJSON(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if base, got := allocs(flat), allocs(nested); got > base+levels/2 {
+		t.Fatalf("nested array used %.0f allocations, flat array used %.0f", got, base)
 	}
 }

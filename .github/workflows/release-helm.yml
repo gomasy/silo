@@ -19,7 +19,7 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
-          version: v4.3.2
+          version: v4.3.3
 
       - name: Validate tag and package chart
         run: |
@@ -29,6 +29,7 @@ jobs:
             echo "Expected chart-$version for helm/silo, got $GITHUB_REF_NAME" >&2
             exit 1
           fi
+          buildscripts/verify-helm-versions.sh
           helm lint helm/silo
           helm package helm/silo --destination "$RUNNER_TEMP"
 

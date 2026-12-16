@@ -98,6 +98,9 @@ func batchKeyRotateContext(encoded string) (kms.Context, error) {
 	if encoded == "" {
 		return ctx, nil
 	}
+	if len(encoded) > crypto.MaxKMSContextSize {
+		return nil, fmt.Errorf("KMS context is too large: %w", errInvalidArgument)
+	}
 	b, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, err
@@ -248,8 +251,15 @@ func (r *BatchJobKeyRotateV1) rotateAuthzRequests(oi ObjectInfo) []batchAuthzReq
 	}
 }
 
-// KeyRotate rotates encryption key of an object. A version that Object Lock
-// protects is not rewritten: it returns ObjectLocked.
+// rotationSource identifies the source encryption and whether this job can
+// rotate it. SSE-S3 can migrate to SSE-KMS, but the reverse is disallowed.
+func (e BatchJobKeyRotateEncryption) rotationSource(metadata map[string]string) (crypto.Type, bool) {
+	kind, _ := crypto.IsEncrypted(metadata)
+	return kind, kind == crypto.S3 || (kind == crypto.S3KMS && e.Type != sses3)
+}
+
+// KeyRotate rotates the encryption key of an object. An authorized rotation
+// returns ObjectLocked without rewriting a protected version.
 func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, objInfo ObjectInfo, sub *batchJobSubmitter) error {
 	srcBucket := r.Bucket
 	srcObject := objInfo.Name
@@ -257,12 +267,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	if objInfo.DeleteMarker || !objInfo.VersionPurgeStatus.Empty() {
 		return nil
 	}
-	sseKMS := crypto.S3KMS.IsEncrypted(objInfo.UserDefined)
-	sseS3 := crypto.S3.IsEncrypted(objInfo.UserDefined)
-	if !sseKMS && !sseS3 { // neither sse-s3 nor sse-kms disallowed
-		return errInvalidEncryptionParameters
-	}
-	if sseKMS && r.Encryption.Type == sses3 { // previously encrypted with sse-kms, now sse-s3 disallowed
+	if _, ok := r.Encryption.rotationSource(objInfo.UserDefined); !ok {
 		return errInvalidEncryptionParameters
 	}
 	versioned := globalBucketVersioningSys.PrefixEnabled(srcBucket, srcObject)
@@ -287,21 +292,24 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	if err != nil {
 		return err
 	}
+	// Another rotation can change the encryption without changing the version
+	// ID. Use the copy read under the write lock for all rewrite decisions.
+	sourceKind, ok := r.Encryption.rotationSource(obj.UserDefined)
+	if !ok {
+		return errInvalidEncryptionParameters
+	}
 	// Decide on the version as it is under the lock that the rewrite holds,
 	// before any key is requested, with the metadata of all its copies.
 	logical, err := batchAuthoritativeVersion(ctx, api, r.Bucket, objInfo.Name, obj)
 	if err != nil {
 		return err
 	}
-	if enforceRetentionForDeletion(ctx, logical) {
-		return ObjectLocked{Bucket: r.Bucket, Object: obj.Name, VersionID: obj.VersionID}
-	}
 	p, err := sub.principal(ctx)
 	if err != nil {
 		return err
 	}
-	// Authorize the copy that is read and rewritten, and the version as all
-	// its copies describe it.
+	// Authorize both the copy being rewritten and the logical version
+	// before reporting an Object Lock skip.
 	for _, v := range batchUniqueVersions(obj, logical) {
 		for _, req := range r.rotateAuthzRequests(v) {
 			if err := p.authorize(req); err != nil {
@@ -309,17 +317,18 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 			}
 		}
 	}
+	if enforceRetentionForDeletion(ctx, logical) {
+		return ObjectLocked{Bucket: r.Bucket, Object: obj.Name, VersionID: obj.VersionID}
+	}
 	oi := obj.Clone()
 	var (
 		newKeyID       string
 		newKeyContext  kms.Context
 		replaceContext bool
-		targetKind     crypto.Type = crypto.S3
+		targetKind     = sourceKind
 	)
-	if sseKMS || r.Encryption.Type == ssekms {
+	if r.Encryption.Type == ssekms {
 		targetKind = crypto.S3KMS
-	}
-	if (sseKMS || sseS3) && r.Encryption.Type == ssekms {
 		newKeyContext, err = r.Encryption.parseContext()
 		if err != nil {
 			return err
@@ -337,7 +346,7 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 	}
 
 	if oi.Legacy {
-		if targetKind == crypto.S3KMS && !replaceContext && len(newKeyContext) == 0 && sseKMS {
+		if sourceKind == crypto.S3KMS && !replaceContext {
 			_, _, _, newKeyContext, err = crypto.S3KMS.ParseMetadata(oi.UserDefined)
 			if err != nil {
 				return err
@@ -376,7 +385,6 @@ func (r *BatchJobKeyRotateV1) KeyRotate(ctx context.Context, api ObjectLayer, ob
 			return err
 		}
 		crypto.RemoveInternalEntries(oi.UserDefined)
-		delete(oi.UserDefined, crypto.MetaContext)
 		delete(oi.UserDefined, ReservedMetadataPrefix+"compression")
 		delete(oi.UserDefined, ReservedMetadataPrefix+"actual-size")
 		maps.Copy(oi.UserDefined, encMetadata)
@@ -512,7 +520,26 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		delay = batchKeyRotateJobDefaultRetryDelay
 	}
 
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	defer cancelCause(nil)
+	// refuse ends the job for its submitter: record why before stopping.
+	refuse := func(err error) {
+		if isBatchJobUnavailable(err) {
+			ri.pause(err)
+		} else {
+			ri.refuse(err)
+		}
+		cancelCause(err)
+	}
+
+	reads := batchWalkFilterReads(r.Flags.Filter.Tags, r.Flags.Filter.Metadata)
+	if r.Flags.Filter.KMSKeyID != "" {
+		reads.object = true
+	}
 	selectObj := func(info FileInfo) (ok bool) {
+		if ctx.Err() != nil || !batchResumeAfter(lastObject, decodeDirObject(info.Name)) {
+			return false
+		}
 		if r.Flags.Filter.OlderThan > 0 && time.Since(info.ModTime) < r.Flags.Filter.OlderThan {
 			// skip all objects that are newer than specified older duration
 			return false
@@ -530,6 +557,11 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 
 		if !r.Flags.Filter.CreatedBefore.IsZero() && r.Flags.Filter.CreatedBefore.After(info.ModTime) {
 			// skip all objects that are created after the specified time.
+			return false
+		}
+
+		if err := reads.authorizeFile(ctx, job.Submitter, r.Bucket, &info); err != nil {
+			refuse(err)
 			return false
 		}
 
@@ -592,17 +624,6 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 		return err
 	}
 
-	ctx, cancelCause := context.WithCancelCause(ctx)
-	defer cancelCause(nil)
-	// refuse ends the job for its submitter: record why before stopping.
-	refuse := func(err error) {
-		if isBatchJobUnavailable(err) {
-			ri.pause(err)
-		} else {
-			ri.refuse(err)
-		}
-		cancelCause(err)
-	}
 	progress := newBatchProgress(ri, r.Bucket)
 
 	results := make(chan itemOrErr[ObjectInfo], 100)
@@ -682,7 +703,9 @@ func (r *BatchJobKeyRotateV1) Start(ctx context.Context, api ObjectLayer, job Ba
 					break
 				}
 				if delay > 0 {
-					time.Sleep(delay + time.Duration(rand.Float64()*float64(delay)))
+					if err := sleepContext(ctx, delay+time.Duration(rand.Float64()*float64(delay))); err != nil {
+						return // Leave the unfinished version pending.
+					}
 				}
 			}
 			progress.done(seq, result.Name, counts)

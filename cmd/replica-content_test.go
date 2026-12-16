@@ -19,6 +19,8 @@ package cmd
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -85,6 +87,15 @@ func TestAPIReplicaPreservesProtectedContent(t *testing.T) {
 						case "GOVERNANCE":
 							body = nil
 						}
+						withChecksum := encryption == "sse-c" && protection == "LEGALHOLD"
+						if withChecksum {
+							if multipart {
+								headers[xhttp.AmzChecksumAlgo] = "CRC32"
+								headers[xhttp.AmzChecksumType] = xhttp.AmzChecksumTypeFullObject
+							} else {
+								headers[xhttp.AmzChecksumCRC32] = crc32Checksum(body)
+							}
+						}
 						if !multipart {
 							putCopyChecksumSource(t, router, cred, bucket, key, body, headers)
 						} else {
@@ -118,6 +129,9 @@ func TestAPIReplicaPreservesProtectedContent(t *testing.T) {
 						gr.Close()
 						if err != nil {
 							t.Fatal(err)
+						}
+						if withChecksum && len(src.Checksum) == 0 {
+							t.Fatalf("%s: missing source checksum", key)
 						}
 						for _, altered := range []bool{true, false} {
 							data := bytes.Clone(wire)
@@ -173,6 +187,11 @@ func TestAPIReplicaPreservesProtectedContent(t *testing.T) {
 									if err != nil {
 										t.Fatal(err)
 									}
+									if !altered {
+										// A peer may report its stored size on retransmit.
+										// Compression or encryption can make that differ from the GET length.
+										actual = src.Size
+									}
 									partHdrs[xhttp.MinIOReplicationActualObjectSize] = strconv.FormatInt(actual, 10)
 									rec = request(http.MethodPost, getCompleteMultipartUploadURL("", bucket, key, init.UploadID), complete, partHdrs)
 								}
@@ -186,11 +205,20 @@ func TestAPIReplicaPreservesProtectedContent(t *testing.T) {
 							}
 							getHdrs := map[string]string{}
 							if encryption == "sse-c" {
-								getHdrs = enc
+								maps.Copy(getHdrs, enc)
+							}
+							if withChecksum {
+								getHdrs[xhttp.AmzChecksumMode] = "ENABLED"
 							}
 							got := request(http.MethodGet, getGetObjectURL("", bucket, key)+"?versionId="+src.VersionID, nil, getHdrs)
 							if got.Code != http.StatusOK || !bytes.Equal(got.Body.Bytes(), body) {
 								t.Fatalf("%s %s: protected content changed or became unreadable: %d", backend, key, got.Code)
+							}
+							if withChecksum && got.Header().Get(xhttp.AmzChecksumCRC32) != crc32Checksum(body) {
+								t.Fatalf("%s %s: wrong checksum on readback", backend, key)
+							}
+							if length := got.Header().Get(xhttp.ContentLength); length != strconv.Itoa(len(body)) {
+								t.Fatalf("%s %s: Content-Length = %q, want %d", backend, key, length, len(body))
 							}
 						}
 					}
@@ -237,6 +265,108 @@ func TestLockedSSECReplicaRejectsChangedSeal(t *testing.T) {
 	}
 	if err := verifyLockedReplica(t.Context(), incoming, stored, open, open); err == nil {
 		t.Fatal("changed SSE-C seal accepted")
+	}
+}
+
+func TestApplyReplicaChecksum(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("encrypted"))
+	for _, tc := range []struct {
+		name                  string
+		ssec                  bool
+		initial, header, want string
+	}{
+		{"plain", false, "", encoded, ""},
+		{"plain pre-upgrade upload", false, "legacy", "", ""},
+		{"SSE-C at initiation", true, "", encoded, "encrypted"},
+		{"SSE-C at completion", true, "initial", encoded, "encrypted"},
+		{"SSE-C retained at completion", true, "initial", "", "initial"},
+		{"SSE-C invalid encoding", true, "initial", encoded + "!", "initial"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fi := FileInfo{Checksum: []byte(tc.initial)}
+			headers := map[string]string{"etag": "keep"}
+			if tc.header != "" {
+				headers[ReplicationSsecChecksumHeader] = tc.header
+			}
+			fi.applyReplicaChecksum(headers, tc.ssec)
+			if string(fi.Checksum) != tc.want {
+				t.Errorf("checksum = %q, want %q", fi.Checksum, tc.want)
+			}
+			if len(headers) != 1 || headers["etag"] != "keep" {
+				t.Errorf("remaining metadata = %v", headers)
+			}
+		})
+	}
+}
+
+func TestLockedReplicaChecksum(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		ssec             bool
+		stored, incoming string
+		locked           bool
+	}{
+		{"SSE-C identical", true, "original", "original", false},
+		{"SSE-C omitted", true, "original", "", true},
+		{"SSE-C changed", true, "original", "different", true},
+		{"SSE-C previously absent", true, "", "added", false},
+		{"locally verified", false, "original", "recomputed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := ObjectInfo{Bucket: "bucket", Name: "key", UserDefined: batchLockMeta("LEGALHOLD"), Checksum: []byte(tc.stored)}
+			if tc.ssec {
+				stored.UserDefined[crypto.MetaSealedKeySSEC] = "seal"
+			}
+			incoming := stored
+			incoming.Checksum = []byte(tc.incoming)
+			reads := 0
+			open := func() (*GetObjectReader, error) {
+				reads++
+				return NewGetObjectReaderFromReader(bytes.NewReader(nil), stored, ObjectOptions{})
+			}
+			err := verifyLockedReplica(t.Context(), incoming, stored, open, open)
+			if tc.locked {
+				if _, ok := err.(ObjectLocked); !ok || reads != 0 {
+					t.Fatalf("got %v and %d reads, want ObjectLocked before reading", err, reads)
+				}
+			} else if err != nil || reads != 2 {
+				t.Fatalf("got %v and %d reads, want both streams compared", err, reads)
+			}
+		})
+	}
+}
+
+func TestReplicaReferenceCopyETag(t *testing.T) {
+	z, bucket := bulkDeletePools(t, 1)
+	body := []byte("reference copy")
+	for _, multipart := range []bool{false, true} {
+		key := fmt.Sprintf("reference-multipart-%t", multipart)
+		var src ObjectInfo
+		if multipart {
+			src = putVersionedMultipartObject(t, z, bucket, key, body)
+		} else {
+			src = putVersionedObjectBytes(t, z, bucket, key, body)
+		}
+		src.metadataOnly = true
+		var checked ObjectInfo
+		dst := ObjectOptions{
+			Versioned: true, VersionID: mustGetUUID(), ReplicationRequest: true, ReplicaLockReconcile: true,
+			replicaContentGuard: func(_ context.Context, _, _ string, incoming ObjectInfo, _ func() (*GetObjectReader, error)) error {
+				checked = incoming
+				return nil
+			},
+		}
+		copied, err := z.CopyObject(t.Context(), bucket, key, bucket, key, src, ObjectOptions{VersionID: src.VersionID}, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, stored := readVersionedObjectBytes(t, z, bucket, key, dst.VersionID)
+		if checked.VersionID != dst.VersionID || checked.isMultipart() != multipart {
+			t.Fatalf("%s: checked version %q, multipart=%t, want version %q, multipart=%t", key, checked.VersionID, checked.isMultipart(), dst.VersionID, multipart)
+		}
+		if src.ETag == "" || checked.ETag != src.ETag || copied.ETag != src.ETag || stored.ETag != src.ETag || !bytes.Equal(got, body) {
+			t.Fatalf("%s: ETags source=%q checked=%q copied=%q stored=%q, body=%q", key, src.ETag, checked.ETag, copied.ETag, stored.ETag, got)
+		}
 	}
 }
 

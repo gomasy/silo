@@ -20,6 +20,7 @@ package s3select
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,9 +29,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/klauspost/cpuid/v2"
 	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio/internal/s3select/sql"
 	"github.com/minio/simdjson-go"
 )
 
@@ -148,6 +151,295 @@ func TestJSONLinesRejectsOversizedRecord(t *testing.T) {
 	if gotS := strings.TrimSpace(string(got)); gotS != `{"id":1}` {
 		t.Fatalf("expected records before oversized record to be returned, got %q", gotS)
 	}
+}
+
+type projectionRecorder struct {
+	sql.Record
+	columns int
+}
+
+func (r *projectionRecorder) Set(string, *sql.Value) (sql.Record, error) {
+	r.columns++
+	return r, nil
+}
+
+func TestSelectResultSize(t *testing.T) {
+	s := S3Select{Output: OutputSerialization{format: jsonFormat}}
+	input, err := s.outputRecord().Set("part", sql.FromString(strings.Repeat("a", maxRecordSize/2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Test the evaluation boundary separately from the encoded size limit.
+	for _, tc := range []struct {
+		name     string
+		query    string
+		columns  int
+		tooLarge bool
+	}{
+		{"exact payload limit", "SELECT s.part, s.part FROM S3Object s", 2, false},
+		{"one byte over", "SELECT s.part, s.part, 'x' FROM S3Object s", 2, true},
+		{"nested values", "SELECT (s.part, 1), (s.part, 2) FROM S3Object s", 1, true},
+		{"list in predicate", "SELECT 1 FROM S3Object s WHERE (s.part, s.part, 'x') IS NOT NULL", 0, true},
+		{"membership candidates", "SELECT 1 FROM S3Object s WHERE 'ok' IN (s.part, s.part, 'ok')", 1, false},
+		{"single array candidate", "SELECT 1 FROM S3Object s WHERE 2 IN ((1, 2))", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := sql.ParseSelectStatement(tc.query + " LIMIT 1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := &projectionRecorder{}
+			row, err := stmt.Eval(input, out)
+			if tc.tooLarge {
+				var selErr SelectError
+				if !errors.As(err, &selErr) || selErr.ErrorCode() != "OverMaxRecordSize" || selErr.HTTPStatusCode() != http.StatusBadRequest {
+					t.Fatalf("expected OverMaxRecordSize, got %v", err)
+				}
+				if row != nil || stmt.LimitReached() {
+					t.Fatal("incomplete row was returned or counted")
+				}
+			} else if err != nil || row != out || !stmt.LimitReached() {
+				t.Fatalf("expected one result row, got %v", err)
+			}
+			if out.columns != tc.columns {
+				t.Fatalf("Set called %d times, want %d", out.columns, tc.columns)
+			}
+		})
+	}
+}
+
+func TestSelectResultSizeEvent(t *testing.T) {
+	request := []byte(`<SelectObjectContentRequest>
+	<Expression>SELECT s._1, s._1 FROM S3Object s</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization><CSV/></InputSerialization>
+	<OutputSerialization><CSV/></OutputSerialization>
+</SelectObjectContentRequest>`)
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"payload too large", "ok\n" + strings.Repeat("a", maxRecordSize/2+1), "ok,ok\n"},
+		{"delimiters exceed limit", strings.Repeat("a", maxRecordSize/2), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := evaluateSelectForTest(t, request, []byte(tc.input+"\n"))
+			if err == nil || !strings.Contains(err.Error(), "OverMaxRecordSize") {
+				t.Fatalf("expected OverMaxRecordSize, got %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("expected %q before size error, got %d bytes", tc.want, len(got))
+			}
+		})
+	}
+}
+
+type testRecordReader func(sql.Record) (sql.Record, error)
+
+func (r testRecordReader) Read(dst sql.Record) (sql.Record, error) { return r(dst) }
+func (testRecordReader) Close() error                              { return nil }
+
+func TestEvaluateOutputBatching(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		records int
+		size    int
+	}{
+		{"bytes", 2, maxRecordSize / 2},
+		{"count", 100, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := sql.ParseSelectStatement("SELECT * FROM S3Object")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &S3Select{
+				statement: &stmt,
+				Input:     InputSerialization{format: jsonFormat},
+				Output:    OutputSerialization{format: jsonFormat},
+			}
+			s.Output.JSONArgs.RecordDelimiter = "\n"
+			w := &testResponseWriter{}
+			var want bytes.Buffer
+			synctest.Test(t, func(t *testing.T) {
+				n := 0
+				s.recordReader = testRecordReader(func(dst sql.Record) (sql.Record, error) {
+					if n > tc.records {
+						return nil, io.EOF
+					}
+					if n == tc.records-1 || n == tc.records {
+						// Let the writer stage any batch before supplying another row.
+						synctest.Wait()
+						if got, want := bytes.Contains(w.response, recordsHeader), n == tc.records; got != want {
+							t.Errorf("Records event after %d rows: got %t, want %t", n, got, want)
+						}
+					}
+					value := "tail"
+					if n < tc.records {
+						value = fmt.Sprintf("%0*d", tc.size-len(`{"v":""}`)-1, n)
+					}
+					n++
+					fmt.Fprintf(&want, "{\"v\":%q}\n", value)
+					if dst == nil {
+						dst = s.outputRecord()
+					}
+					dst.Reset()
+					return dst.Set("v", sql.FromString(value))
+				})
+				s.Evaluate(w)
+				if n != tc.records+1 {
+					t.Fatalf("read %d rows, want %d", n, tc.records+1)
+				}
+			})
+			got, err := decodeEvents(t, w.response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want.Bytes()) {
+				t.Fatalf("unexpected record data, got %d bytes, want %d", len(got), want.Len())
+			}
+			if !bytes.Contains(w.response, newStatsMessage(-1, -1, int64(want.Len()))) {
+				t.Fatalf("missing final stats for %d returned bytes", want.Len())
+			}
+		})
+	}
+}
+
+func TestEvaluateOutputRecordSize(t *testing.T) {
+	const request = `<SelectRequest>
+		<Expression>SELECT * FROM S3Object</Expression>
+		<ExpressionType>SQL</ExpressionType>
+		<InputSerialization><JSON><Type>LINES</Type></JSON></InputSerialization>
+		<OutputSerialization><JSON><RecordDelimiter>&#13;&#10;</RecordDelimiter></JSON></OutputSerialization>
+	</SelectRequest>`
+	for _, size := range []int{maxRecordSize, maxRecordSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			s, err := NewS3Select(strings.NewReader(request))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Isolate the output limit and count both bytes of the delimiter.
+			value := strings.Repeat("x", size-len(`{"v":""}`)-2)
+			rows := []string{"first", value}
+			s.recordReader = testRecordReader(func(sql.Record) (sql.Record, error) {
+				if len(rows) == 0 {
+					if size > maxRecordSize {
+						t.Error("read past the output size error")
+					}
+					return nil, io.EOF
+				}
+				v := rows[0]
+				rows = rows[1:]
+				return s.outputRecord().Set("v", sql.FromString(v))
+			})
+			w := &testResponseWriter{}
+			s.Evaluate(w)
+			got, err := decodeEvents(t, w.response)
+			want := `{"v":"first"}` + "\r\n"
+			if size == maxRecordSize {
+				if err != nil {
+					t.Fatal(err)
+				}
+				want += `{"v":"` + value + `"}` + "\r\n"
+			} else if err == nil || !strings.Contains(err.Error(), "OverMaxRecordSize") {
+				t.Fatalf("expected OverMaxRecordSize, got %v", err)
+			}
+			if string(got) != want {
+				t.Fatalf("unexpected record data, got %d bytes, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
+type failingJSONRecord struct {
+	sql.Record
+	writes int
+}
+
+func (r *failingJSONRecord) Clone(sql.Record) sql.Record { return r }
+
+func (r *failingJSONRecord) WriteJSON(w io.Writer) error {
+	r.writes++
+	_, _ = io.WriteString(w, "partial")
+	return io.ErrShortWrite
+}
+
+func TestEvaluateMarshalError(t *testing.T) {
+	marshalEvent := NewErrorMessage("InternalError", io.ErrShortWrite.Error())
+	readErr := errTruncatedInput(io.ErrUnexpectedEOF)
+	readEvent := NewErrorMessage(readErr.ErrorCode(), readErr.ErrorMessage())
+	for _, tc := range []struct {
+		name    string
+		query   string
+		readErr error
+		prefix  bool
+		want    []byte
+	}{
+		{"end of input", "SELECT * FROM S3Object", io.EOF, false, marshalEvent},
+		{"limit", "SELECT * FROM S3Object LIMIT 1", readErr, false, marshalEvent},
+		{"prior read error", "SELECT * FROM S3Object", readErr, false, readEvent},
+		{"complete row before error", "SELECT * FROM S3Object", io.EOF, true, append(newRecordsMessage([]byte(`{"v":1}`)), marshalEvent...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := sql.ParseSelectStatement(tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := &failingJSONRecord{}
+			s := &S3Select{
+				statement: &stmt,
+				Input:     InputSerialization{format: jsonFormat},
+				Output:    OutputSerialization{format: jsonFormat},
+			}
+			s.recordReader = testRecordReader(func(prev sql.Record) (sql.Record, error) {
+				if prev == nil && tc.prefix {
+					return s.outputRecord().Set("v", sql.FromInt(1))
+				}
+				if prev != record {
+					return record, nil
+				}
+				return nil, tc.readErr
+			})
+			w := &testResponseWriter{}
+			synctest.Test(t, func(t *testing.T) {
+				s.Evaluate(w)
+			})
+			if record.writes != 1 {
+				t.Fatalf("got %d marshal attempts, want one", record.writes)
+			}
+			if !bytes.Equal(w.response, tc.want) {
+				t.Fatalf("got %q, want %q", w.response, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvaluateStopsWriterOnPanic(t *testing.T) {
+	stmt, err := sql.ParseSelectStatement("SELECT * FROM S3Object")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// synctest requires all goroutines started in the test to exit.
+	synctest.Test(t, func(t *testing.T) {
+		s := &S3Select{
+			statement: &stmt,
+			recordReader: testRecordReader(func(sql.Record) (sql.Record, error) {
+				panic(io.ErrUnexpectedEOF)
+			}),
+		}
+		w := &testResponseWriter{}
+		defer func() {
+			if got := recover(); got != io.ErrUnexpectedEOF {
+				t.Fatalf("unexpected panic value %v", got)
+			}
+			if len(w.response) != 0 {
+				t.Fatalf("unexpected response %q", w.response)
+			}
+		}()
+		s.Evaluate(w)
+	})
 }
 
 func TestEvaluatePreservesSelectErrorEvents(t *testing.T) {
@@ -1232,6 +1524,37 @@ true`,
 			gotS := strings.TrimSpace(string(got))
 			if gotS != testCase.wantResult {
 				t.Errorf("received response does not match with expected reply.\nQuery: %s\n=====\ngot: %s\n=====\nwant: %s\n=====\n", testCase.query, gotS, testCase.wantResult)
+			}
+		})
+	}
+}
+
+func TestCSVOutputFieldDelimiter(t *testing.T) {
+	const request = `<SelectObjectContentRequest>
+	<Expression>SELECT * FROM S3Object</Expression>
+	<ExpressionType>SQL</ExpressionType>
+	<InputSerialization><CSV/></InputSerialization>
+	<OutputSerialization><CSV>%s</CSV></OutputSerialization>
+</SelectObjectContentRequest>`
+	for _, tc := range []struct {
+		name   string
+		option string
+		want   string
+	}{
+		{"omitted", "", "east,west\n"},
+		{"empty", "<FieldDelimiter/>", "east,west\n"},
+		{"custom", "<FieldDelimiter>|</FieldDelimiter>", "east|west\n"},
+		{"space", "<FieldDelimiter> </FieldDelimiter>", "east west\n"},
+		{"unicode", "<FieldDelimiter>·</FieldDelimiter>", "east·west\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := fmt.Sprintf(request, tc.option)
+			got, err := evaluateSelectForTest(t, []byte(req), []byte("east,west\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
 	}

@@ -191,6 +191,20 @@ func replaceObjectLockMetadata(metadata map[string]string, state objectLockState
 	state.restoreLegalHold(metadata)
 }
 
+// copiesOfLatestWrite takes the copies of one version, sorted newest first.
+// A UUID identifies a single write. The null version is reused on overwrite,
+// but copies made by data movement preserve the original modification time.
+func copiesOfLatestWrite(copies []PoolObjInfo) []PoolObjInfo {
+	if normalizeVersionID(copies[0].ObjInfo.VersionID) != nullVersionID {
+		return copies
+	}
+	n := 1
+	for n < len(copies) && copies[n].ObjInfo.ModTime.Equal(copies[0].ObjInfo.ModTime) {
+		n++
+	}
+	return copies[:n]
+}
+
 func mergedPoolObjectInfo(copies []PoolObjInfo) ObjectInfo {
 	oi := copies[0].ObjInfo
 	oi.UserDefined = maps.Clone(oi.UserDefined)
@@ -198,7 +212,8 @@ func mergedPoolObjectInfo(copies []PoolObjInfo) ObjectInfo {
 		oi.UserDefined = make(map[string]string)
 	}
 	replaceObjectLockMetadata(oi.UserDefined, mergePoolLockState(copies))
-	for _, copy := range copies[1:] {
+	// Unlike Object Lock, tag revisions only apply to the same write.
+	for _, copy := range copiesOfLatestWrite(copies)[1:] {
 		ts := copy.ObjInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp]
 		stamp, _ := time.Parse(time.RFC3339Nano, ts)
 		if olderThan(oi.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp], stamp) {
@@ -296,7 +311,8 @@ func (z *erasureServerPools) updatePoolMetadata(ctx context.Context, bucket, obj
 		return ReplicateDecision{}, nil
 	}
 	var primary ObjectInfo
-	for _, copy := range copies {
+	// Do not give an earlier write the current object's metadata or MTime.
+	for _, copy := range copiesOfLatestWrite(copies) {
 		oi, err := z.serverPools[copy.Index].PutObjectMetadata(ctx, bucket, object, opts)
 		if err != nil {
 			return ObjectInfo{}, err
@@ -395,12 +411,28 @@ func (z *erasureServerPools) retireReplicaCopies(ctx context.Context, bucket, ob
 	})
 }
 
-// deleteObjectReconciled evaluates any condition once against the logical
-// version, then removes all its copies under the same lock as pooled writers.
+// dataBehindMarker returns the data copies of an addressed version when
+// its newest copy is a marker. Keep the original order and slice intact for
+// metadata callbacks and cleanup.
+func dataBehindMarker(copies []PoolObjInfo) []PoolObjInfo {
+	if len(copies) < 2 || !copies[0].ObjInfo.DeleteMarker {
+		return nil
+	}
+	var data []PoolObjInfo
+	for _, c := range copies[1:] {
+		if !c.ObjInfo.DeleteMarker {
+			data = append(data, c)
+		}
+	}
+	return data
+}
+
+// deleteObjectReconciled checks the logical version and removes its copies
+// under the same lock as pooled writers.
 func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
 	copies, err := z.objectPoolInfos(ctx, bucket, object, opts)
 	if err != nil {
-		if opts.isVersionPurge() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
+		if opts.needsPurgeProof() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
 			if quorumErr := z.checkPurgeAbsent(ctx, bucket, object, opts.VersionID); quorumErr != nil {
 				return ObjectInfo{}, quorumErr
 			}
@@ -454,12 +486,19 @@ func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket,
 			}
 			logical = mergedPoolObjectInfo(versions)
 		}
-		// Keep the retention gate first. These callbacks independently evaluate
-		// the logical version and run once before any deletion; the handler only
-		// sweeps metadata's transition state after a successful delete.
+		// Check retention before scheduling replication or deleting any copy.
 		if opts.EvalRetentionBypassFn != nil {
 			if err := opts.EvalRetentionBypassFn(logical, gerr); err != nil {
 				return ObjectInfo{}, err
+			}
+			// An addressed delete also removes data behind a marker. Check
+			// its merged protection while keeping the marker for metadata.
+			if opts.VersionID != "" {
+				if data := dataBehindMarker(copies); len(data) > 0 {
+					if err := opts.EvalRetentionBypassFn(mergedPoolObjectInfo(data), nil); err != nil {
+						return ObjectInfo{}, err
+					}
+				}
 			}
 			opts.EvalRetentionBypassFn = nil
 			if !opts.Versioned && !opts.DeleteMarker && opts.VersionID == "" {
@@ -476,10 +515,15 @@ func (z *erasureServerPools) deleteObjectReconciled(ctx context.Context, bucket,
 			if err != nil {
 				return ObjectInfo{}, err
 			}
-			if decision.ReplicateAny() {
-				opts.SetDeleteReplicationState(decision, opts.VersionID)
+			if err := opts.registerDeleteReplication(decision, logical, copies[1:]...); err != nil {
+				return ObjectInfo{}, err
 			}
 			opts.EvalMetadataFn = nil
+		}
+	}
+	if opts.deleteUpdate != nil {
+		if err := opts.resolveDeleteReplication(primary.ObjInfo, copies[1:]...); err != nil {
+			return ObjectInfo{}, err
 		}
 	}
 	if opts.isVersionPurge() {
@@ -596,6 +640,11 @@ func (z *erasureServerPools) deleteObjectsReconciled(ctx context.Context, bucket
 				if batch.errs[j] != nil {
 					errs[i] = batch.errs[j]
 				} else if phase == 1 || primary[i] == -1 {
+					// With no known primary, a removal in any pool takes
+					// precedence over an already absent reply elsewhere.
+					if primary[i] == -1 && deleted[i].found && batch.deleted[j].noOp {
+						continue
+					}
 					deleted[i] = batch.deleted[j]
 				}
 			}
@@ -637,10 +686,19 @@ func (z *erasureServerPools) deleteObjectsReconciled(ctx context.Context, bucket
 	return deleted, errs
 }
 
+// An unresolved worker update cannot authorize removal, but a missing
+// version still requires the same proof as an ordinary physical purge.
+func (o ObjectOptions) needsPurgeProof() bool {
+	if o.deleteUpdate != nil {
+		return o.deleteUpdate.purge && o.VersionID != "" && o.VersionID != nullVersionID
+	}
+	return o.isVersionPurge()
+}
+
 // isVersionPurge distinguishes physical removal from marker creation and
 // replication-state updates. Call again after metadata callbacks.
 func (o ObjectOptions) isVersionPurge() bool {
-	if o.VersionID == "" || o.VersionID == nullVersionID || o.DeleteMarker ||
+	if o.deleteUpdate != nil || o.VersionID == "" || o.VersionID == nullVersionID || o.DeleteMarker ||
 		o.DeletePrefix || o.DataMovement || o.InclFreeVersions || o.Expiration.Expire ||
 		o.Transition != (TransitionOptions{}) {
 		return false
@@ -706,6 +764,7 @@ func deleteSetGroupsLimitValue() int {
 }
 
 type setDeleteBatch struct {
+	z        *erasureServerPools
 	bucket   string
 	objects  []ObjectToDelete
 	opts     ObjectOptions
@@ -725,7 +784,7 @@ func (z *erasureServerPools) deleteObjectsInSets(ctx context.Context, bucket str
 	}
 	order := slices.Sorted(maps.Keys(groups))
 	b := setDeleteBatch{
-		bucket: bucket, objects: objects, opts: opts,
+		z: z, bucket: bucket, objects: objects, opts: opts,
 		dobjects: dobjects, derrs: derrs, timeout: timeout,
 	}
 	sem := make(chan struct{}, min(len(order), deleteSetGroupsLimitValue()))
@@ -769,8 +828,14 @@ func (b setDeleteBatch) runOnSet(ctx context.Context, er *erasureObjects, member
 		fail(err)
 		return
 	}
+	defer unlock()
+	if b.opts.Expiration.Expire {
+		batch, members = b.z.filterQueuedExpiries(lkctx.Context(), b.bucket, batch, members, b.dobjects, b.derrs)
+		if len(batch) == 0 {
+			return
+		}
+	}
 	deleted, errs := er.DeleteObjects(lkctx.Context(), b.bucket, batch, b.opts)
-	unlock()
 	for j, i := range members {
 		if errs[j] == nil && deleted[j].found {
 			b.dobjects[i], b.derrs[i] = deleted[j], nil

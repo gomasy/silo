@@ -1,5 +1,3 @@
-//go:build consistency_strict
-
 // Copyright (c) 2026 Feng Ruohang
 //
 // This file is part of Silo Object Storage.
@@ -223,13 +221,13 @@ func TestMutationLeaseLossAndPartition(t *testing.T) {
 				b.Unlock(blc)
 				bdone <- e
 			}()
-			bearly := false
+			bFinishedEarly := false
 			select {
 			case e := <-bdone:
 				if e != nil {
 					t.Fatal(e)
 				}
-				bearly = true
+				bFinishedEarly = true
 				t.Log("OBS B acquired the same lock and ACKed while A remained physically staged")
 			case <-time.After(150 * time.Millisecond):
 				t.Log("OBS B is waiting for the earlier disk transaction")
@@ -244,7 +242,7 @@ func TestMutationLeaseLossAndPartition(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("A did not finish")
 			}
-			if !bearly {
+			if !bFinishedEarly {
 				select {
 				case e := <-bdone:
 					if e != nil {

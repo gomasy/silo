@@ -18,6 +18,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
 	miniogopolicy "github.com/minio/minio-go/v7/pkg/policy"
 	"github.com/minio/minio-go/v7/pkg/tags"
@@ -68,14 +70,6 @@ func NewPolicySys() *PolicySys {
 	return &PolicySys{}
 }
 
-func getSTSConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
-	m := make(map[string][]string)
-	if d := r.Form.Get("DurationSeconds"); d != "" {
-		m["DurationSeconds"] = []string{d}
-	}
-	return m
-}
-
 type conditionValueSource uint8
 
 const (
@@ -100,18 +94,6 @@ var clientSuppliedConditionKeys = map[string]conditionValueSource{
 	"x-amz-server-side-encryption-aws-kms-key-id":     conditionValueFromHeader,
 	"x-amz-server-side-encryption-customer-algorithm": conditionValueFromHeader,
 	"x-amz-storage-class":                             conditionValueFromHeader | conditionValueFromQuery,
-}
-
-func acceptsConditionValueSource(key string, source conditionValueSource) bool {
-	name := strings.ToLower(key)
-	allowed, ok := clientSuppliedConditionKeys[name]
-	if !ok {
-		return true
-	}
-	if allowed&source == 0 {
-		return false
-	}
-	return source != conditionValueFromQuery || key == name
 }
 
 // internalConditionKeys holds every other name a condition key can resolve to.
@@ -165,6 +147,62 @@ func isInternalConditionKey(key string) bool {
 	return false
 }
 
+// firstConditionValue matches Header.Get and Form.Get for scalar fields.
+// Keep an explicit empty first value and leave the request slices intact.
+func firstConditionValue(values []string) []string {
+	n := min(1, len(values))
+	return values[:n:n]
+}
+
+func addRequestConditionValues(args map[string][]string, key string, values []string, source conditionValueSource) {
+	if isInternalConditionKey(key) {
+		return
+	}
+	name := strings.ToLower(key)
+	if allowed, ok := clientSuppliedConditionKeys[name]; ok {
+		if allowed&source == 0 || (source == conditionValueFromQuery && key != name) {
+			return
+		}
+		args[key] = firstConditionValue(values)
+		return
+	}
+
+	// Keep all values for unrelated fields such as user metadata.
+	if existing, ok := args[key]; ok {
+		args[key] = append(existing, values...)
+	} else {
+		args[key] = values
+	}
+}
+
+// versionIDForPolicy expresses a named version as the object layer reports it.
+// Keep non-UUID values intact for the handler's normal validation.
+func versionIDForPolicy(versionID string) string {
+	if versionID == nullVersionID {
+		return nullVersionID
+	}
+	id, err := uuid.Parse(versionID)
+	if err != nil {
+		return versionID
+	}
+	if id == uuid.Nil {
+		return nullVersionID
+	}
+	return id.String()
+}
+
+type copySourceVersionKey struct{}
+
+// Only CopyObject and UploadPartCopy use a source version as a fallback
+// for request conditions. Keep it on both the request and its later clones.
+func withCopySourceVersion(ctx context.Context, r *http.Request, versionID string) (context.Context, *http.Request) {
+	if versionID == "" {
+		return ctx, r
+	}
+	ctx = context.WithValue(ctx, copySourceVersionKey{}, versionID)
+	return ctx, r.WithContext(ctx)
+}
+
 func getConditionValues(r *http.Request, lc string, cred auth.Credentials) map[string][]string {
 	return getConditionValuesWithExistingTags(r, lc, cred, "")
 }
@@ -174,16 +212,127 @@ func getConditionValuesWithExistingTags(r *http.Request, lc string, cred auth.Cr
 }
 
 func getConditionValuesWithTags(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string) map[string][]string {
-	return getRequestConditionValues(r, lc, cred, existingTags, requestTags, r.Header)
+	return getRequestConditionValues(r, lc, cred, existingTags, requestTags, nil)
 }
 
-func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, encryptionFields http.Header) map[string][]string {
-	currTime := UTCNow()
+func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials, existingTags string, requestTags *string, postForm http.Header) map[string][]string {
+	conditions := newRequestConditions(r, lc, cred, requestTags, postForm)
+	return conditions.forEvaluation(existingTags)
+}
 
+// requestConditions holds the request fields common to successive policy checks.
+// The returned map is borrowed until the next check. Only use it serially.
+type requestConditions struct {
+	values       map[string][]string
+	signedAt     *time.Time
+	existingTags string
+	tagKeys      []string
+}
+
+func (c *requestConditions) forEvaluation(existingTags string) map[string][]string {
+	// Time conditions must still reflect the individual policy evaluation.
+	now := UTCNow()
+	c.values["CurrentTime"] = []string{now.Format(time.RFC3339)}
+	c.values["EpochTime"] = []string{strconv.FormatInt(now.Unix(), 10)}
+	if c.signedAt != nil {
+		c.values["signatureAge"] = []string{strconv.FormatInt(now.Sub(*c.signedAt).Milliseconds(), 10)}
+	}
+
+	if existingTags == c.existingTags {
+		return c.values
+	}
+	// Only visit keys from the previous object, even on a long listing.
+	for _, key := range c.tagKeys {
+		delete(c.values, key)
+	}
+	c.tagKeys = c.tagKeys[:0]
+	c.existingTags = existingTags
+	if existingTags != "" {
+		tag, _ := tags.ParseObjectTags(existingTags)
+		if tag != nil {
+			for k, v := range tag.ToMap() {
+				key := condition.NewKey(condition.ExistingObjectTag, k).Name()
+				c.values[key] = []string{v}
+				c.tagKeys = append(c.tagKeys, key)
+			}
+		}
+	}
+	return c.values
+}
+
+// forPostUpload reuses the signed form's common conditions across destinations.
+// Replace the previous object's tags and storage class with the metadata that
+// will be passed to PutObject, including when either field is absent.
+func (c *requestConditions) forPostUpload(metadata map[string]string) map[string][]string {
+	values := c.forEvaluation("")
+	for _, key := range values["RequestObjectTagKeys"] {
+		delete(values, condition.NewKey(condition.RequestObjectTag, key).Name())
+	}
+	delete(values, "RequestObjectTagKeys")
+	addRequestTagConditions(values, metadata[xhttp.AmzObjectTagging])
+	if class, ok := metadata[xhttp.AmzStorageClass]; ok {
+		values[xhttp.AmzStorageClass] = []string{class}
+	} else {
+		delete(values, xhttp.AmzStorageClass)
+	}
+	return values
+}
+
+func addRequestTagConditions(args map[string][]string, userTags string) {
+	if userTags == "" {
+		return
+	}
+	tag, _ := tags.ParseObjectTags(userTags)
+	if tag == nil {
+		return
+	}
+	tagMap := tag.ToMap()
+	keys := make([]string, 0, len(tagMap))
+	for k, v := range tagMap {
+		args[condition.NewKey(condition.RequestObjectTag, k).Name()] = []string{v}
+		keys = append(keys, k)
+	}
+	args["RequestObjectTagKeys"] = keys
+}
+
+// setGroupConditionValues gives claims precedence over credential groups.
+// String claims are already in values. Built-in users and their derived
+// credentials can instead have memberships recorded only in IAM.
+func setGroupConditionValues(values map[string][]string, username string, claims map[string]any, groups []string) {
+	if list, ok := claims["groups"].([]any); ok {
+		var claimed []string
+		for _, item := range list {
+			if group, ok := item.(string); ok {
+				claimed = append(claimed, group)
+			}
+		}
+		if len(claimed) > 0 {
+			values["groups"] = claimed
+			return
+		}
+	}
+	if _, ok := values["groups"]; ok {
+		return
+	}
+	if len(groups) == 0 {
+		groups = globalIAMSys.policyConditionGroups(username)
+	}
+	if len(groups) > 0 {
+		values["groups"] = groups
+	}
+}
+
+// newPostUploadConditions uses the verified form for authentication and upload
+// fields. Start without tags since each destination supplies its own.
+func newPostUploadConditions(r *http.Request, cred auth.Credentials, form http.Header) requestConditions {
+	return newRequestConditions(r, "", cred, new(string), form)
+}
+
+// Pass a non-nil postForm only for an upload authenticated by its form.
+func newRequestConditions(r *http.Request, lc string, cred auth.Credentials, requestTags *string, postForm http.Header) requestConditions {
 	var (
 		username = cred.AccessKey
 		claims   = cred.Claims
-		groups   = cred.Groups
 	)
 
 	if cred.IsTemp() || cred.IsServiceAccount() {
@@ -202,23 +351,27 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		}
 	}
 
-	// Match the version the object layer will act on: newContext and getOpts both
-	// TrimSpace this value, so leaving it untrimmed here would let a padded
-	// ?versionId=V%20 present a different s3:versionid than the effective version.
+	// Match newContext and getOpts. Only a copy handler supplies a fallback.
 	vid := strings.TrimSpace(r.Form.Get(xhttp.VersionID))
 	if vid == "" {
-		if u, err := url.Parse(r.Header.Get(xhttp.AmzCopySource)); err == nil {
-			vid = strings.TrimSpace(u.Query().Get(xhttp.VersionID))
-		}
+		vid, _ = r.Context().Value(copySourceVersionKey{}).(string)
 	}
 
+	// getRequestAuthType also parses the query for other conditions. A verified
+	// POST form determines the authentication method regardless of HTTP fields.
 	authType := getRequestAuthType(r)
+	uploadFields := r.Header
+	if postForm != nil {
+		authType = authTypePostPolicy
+		uploadFields = postForm
+	}
+
 	var signatureVersion string
 	switch authType {
 	case authTypeSignedV2, authTypePresignedV2:
 		signatureVersion = signV2Algorithm
 	case authTypeSigned, authTypePresigned, authTypeStreamingSigned,
-		authTypeStreamingSignedTrailer, authTypePostPolicy:
+		authTypeStreamingSignedTrailer:
 		signatureVersion = signV4Algorithm
 	case authTypeStreamingUnsignedTrailer:
 		// This form is also valid for a genuinely anonymous request. Only
@@ -239,12 +392,14 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 			authtype = "REST-HEADER"
 		}
 	case authTypePostPolicy:
-		authtype = "POST"
+		// The multipart content type alone does not identify a signed form.
+		if postForm != nil && cred.AccessKey != "" {
+			authtype = "POST"
+			signatureVersion = postPolicySignatureVersion(postForm)
+		}
 	}
 
 	args := map[string][]string{
-		"CurrentTime":      {currTime.Format(time.RFC3339)},
-		"EpochTime":        {strconv.FormatInt(currTime.Unix(), 10)},
 		"SecureTransport":  {strconv.FormatBool(r.TLS != nil)},
 		"SourceIp":         {handlers.GetSourceIPRaw(r)},
 		"UserAgent":        {r.UserAgent()},
@@ -259,7 +414,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	// Null conditions distinguish an absent key from a present key with an
 	// empty value. Only expose s3:versionid when the request names a version.
 	if vid != "" {
-		args["versionid"] = []string{vid}
+		args["versionid"] = []string{versionIDForPolicy(vid)}
 	}
 
 	if lc != "" {
@@ -279,86 +434,58 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	// only changes the authorization outcome of a request that then fails
 	// verification. A date that does not parse leaves the key absent; the
 	// verifier rejects the request as ErrMalformedPresignedDate.
+	var signedAt *time.Time
 	if authType == authTypePresigned {
 		if signedDate, err := time.Parse(iso8601Format, r.Form.Get(xhttp.AmzDate)); err == nil {
-			args["signatureAge"] = []string{strconv.FormatInt(currTime.Sub(signedDate).Milliseconds(), 10)}
+			signedAt = &signedDate
 		}
 	}
 
-	// s3:x-amz-content-sha256 must name the payload hash the request is actually
-	// verified and enforced against, and only one such value. Presence of the
-	// header controls whether the key exists at all (AWS documents that the
-	// query-string form does not populate it), but the value comes from the same
-	// selection getContentSha256Cksum makes for verification: the presigned query
-	// value takes precedence over the header, and a repeated header contributes
-	// only its first value. Exposing every raw header value instead let a
-	// request satisfy a policy with a value the verifier never checked.
-	if _, ok := cloneHeader[xhttp.AmzContentSha256]; ok {
-		args[xhttp.AmzContentSha256] = []string{getContentSha256Cksum(r, serviceS3)}
-		cloneHeader.Del(xhttp.AmzContentSha256)
+	// Expose the payload hash for signed and presigned SigV4 requests
+	// and the framing marker for aws-chunked uploads, including unsigned
+	// trailers. A query parameter alone never creates the condition.
+	switch authType {
+	case authTypeSigned, authTypePresigned, authTypeStreamingSigned,
+		authTypeStreamingSignedTrailer, authTypeStreamingUnsignedTrailer:
+		if _, ok := r.Header[xhttp.AmzContentSha256]; ok {
+			// Match the verifier's presigned query precedence and first header value.
+			args[xhttp.AmzContentSha256] = []string{getContentSha256Cksum(r, serviceS3)}
+		}
 	}
 
+	// Tag keys are literal policy variables. Preserve dots and slashes in both tag sets.
 	userTags := cloneHeader.Get(xhttp.AmzObjectTagging)
 	if requestTags != nil {
 		userTags = *requestTags
 	}
-	if userTags != "" {
-		tag, _ := tags.ParseObjectTags(userTags)
-		if tag != nil {
-			tagMap := tag.ToMap()
-			keys := make([]string, 0, len(tagMap))
-			for k, v := range tagMap {
-				args[pathJoin("RequestObjectTag", k)] = []string{v}
-				keys = append(keys, k)
-			}
-			args["RequestObjectTagKeys"] = keys
-		}
-	}
-	if existingTags != "" {
-		tag, _ := tags.ParseObjectTags(existingTags)
-		if tag != nil {
-			for k, v := range tag.ToMap() {
-				args[pathJoin("ExistingObjectTag", k)] = []string{v}
-			}
-		}
-	}
+	addRequestTagConditions(args, userTags)
 
+	// POST uses signed form fields for Object Lock. Preserve their spelling
+	// for the subsequent POST policy check when normalizing IAM values.
 	for _, objLock := range []string{
 		xhttp.AmzObjectLockMode,
 		xhttp.AmzObjectLockLegalHold,
 		xhttp.AmzObjectLockRetainUntilDate,
 	} {
-		if values, ok := cloneHeader[objLock]; ok {
-			args[strings.TrimPrefix(objLock, "X-Amz-")] = values
+		if values, ok := uploadFields[objLock]; ok {
+			if len(values) > 0 && objLock != xhttp.AmzObjectLockRetainUntilDate {
+				values = []string{strings.ToUpper(values[0])}
+			}
+			args[strings.TrimPrefix(objLock, "X-Amz-")] = firstConditionValue(values)
 		}
 		cloneHeader.Del(objLock)
 	}
 
-	// The two loops below fold raw header and query values into the same map
-	// the server just filled in. Anything they add is indistinguishable, to a
-	// condition, from a value the server derived - and they merge by appending,
-	// so a supplied entry sits alongside the real one rather than replacing it.
-	// The source check keeps headers and query parameters in their actual roles;
-	// isInternalConditionKey keeps both apart from server-derived values.
 	for key, values := range cloneHeader {
-		if strings.EqualFold(key, xhttp.AmzObjectTagging) ||
+		if strings.EqualFold(key, xhttp.AmzContentSha256) ||
+			strings.EqualFold(key, xhttp.AmzObjectTagging) ||
 			strings.EqualFold(key, xhttp.AmzStorageClass) ||
 			strings.EqualFold(key, xhttp.AmzServerSideEncryption) ||
 			strings.EqualFold(key, xhttp.AmzServerSideEncryptionKmsID) ||
 			strings.EqualFold(key, xhttp.AmzServerSideEncryptionCustomerAlgorithm) {
 			continue
 		}
-		if !acceptsConditionValueSource(key, conditionValueFromHeader) {
-			continue
-		}
-		if isInternalConditionKey(key) {
-			continue
-		}
-		if existingValues, found := args[key]; found {
-			args[key] = append(existingValues, values...)
-		} else {
-			args[key] = values
-		}
+		addRequestConditionValues(args, key, values, conditionValueFromHeader)
 	}
 
 	cloneURLValues := make(url.Values, len(r.Form))
@@ -368,17 +495,7 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		if strings.EqualFold(key, xhttp.AmzObjectTagging) || strings.EqualFold(key, xhttp.AmzStorageClass) {
 			continue
 		}
-		if !acceptsConditionValueSource(key, conditionValueFromQuery) {
-			continue
-		}
-		if isInternalConditionKey(key) {
-			continue
-		}
-		if existingValues, found := args[key]; found {
-			args[key] = append(existingValues, values...)
-		} else {
-			args[key] = values
-		}
+		addRequestConditionValues(args, key, values, conditionValueFromQuery)
 	}
 
 	// JWT specific values
@@ -392,35 +509,14 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 		}
 	}
 
-	// Add groups claim which could be a list. This will ensure that the claim
-	// `jwt:groups` works.
-	if grpsVal, ok := claims["groups"]; ok {
-		if grpsIs, ok := grpsVal.([]any); ok {
-			grps := []string{}
-			for _, gI := range grpsIs {
-				if g, ok := gI.(string); ok {
-					grps = append(grps, g)
-				}
-			}
-			if len(grps) > 0 {
-				args["groups"] = grps
-			}
-		}
-	}
-
-	// if not claim groups are available use the one with auth.Credentials
-	if _, ok := args["groups"]; !ok {
-		if len(groups) > 0 {
-			args["groups"] = groups
-		}
-	}
+	setGroupConditionValues(args, username, claims, cred.Groups)
 
 	// SSE reads one value from the request headers, or from the signed form
 	// fields for POST uploads. Expose that same input, preserving presence
 	// and the original key ID spelling for the policy engine.
 	setEncryptionField := func(header string, key condition.KeyName) {
 		delete(args, key.Name())
-		if fields := encryptionFields[header]; len(fields) > 0 {
+		if fields := uploadFields[header]; len(fields) > 0 {
 			args[header] = []string{fields[0]}
 		} else {
 			delete(args, header)
@@ -428,13 +524,13 @@ func getRequestConditionValues(r *http.Request, lc string, cred auth.Credentials
 	}
 	setEncryptionField(xhttp.AmzServerSideEncryption, condition.S3XAmzServerSideEncryption)
 	setEncryptionField(xhttp.AmzServerSideEncryptionCustomerAlgorithm, condition.S3XAmzServerSideEncryptionCustomerAlgorithm)
-	if encryptionFields.Get(xhttp.AmzServerSideEncryption) == xhttp.AmzEncryptionKMS {
+	if uploadFields.Get(xhttp.AmzServerSideEncryption) == xhttp.AmzEncryptionKMS {
 		setEncryptionField(xhttp.AmzServerSideEncryptionKmsID, condition.S3XAmzServerSideEncryptionAwsKmsKeyID)
 	} else {
 		delete(args, condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name())
 		delete(args, xhttp.AmzServerSideEncryptionKmsID)
 	}
-	return args
+	return requestConditions{values: args, signedAt: signedAt}
 }
 
 // PolicyToBucketAccessPolicy converts a MinIO policy into a minio-go policy data structure.

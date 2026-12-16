@@ -19,9 +19,12 @@ package cmd
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"maps"
+	"net"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -106,7 +109,27 @@ func (sys *BucketTargetSys) isOffline(ep *url.URL) bool {
 	return false
 }
 
-// markOffline sets endpoint to offline if network i/o timeout seen.
+// isReplicationTransportError keeps the typed network checks from
+// minio.IsNetworkOrHostDown without its message matching. Health is shared
+// by host, so request-specific text and service replies must not take a
+// target offline. The heartbeat checks service availability separately.
+func isReplicationTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	var reqErr *url.Error
+	if errors.As(err, &reqErr) {
+		switch reqErr.Err.(type) {
+		case *net.OpError, *net.DNSError, net.UnknownNetworkError, *tls.CertificateVerificationError:
+			return true
+		}
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// markOffline records a transport failure until the next health check.
 func (sys *BucketTargetSys) markOffline(ep *url.URL) {
 	sys.hMutex.Lock()
 	defer sys.hMutex.Unlock()
@@ -241,6 +264,15 @@ func (sys *BucketTargetSys) healthStats() map[string]epHealth {
 	return m
 }
 
+// A partially configured target can still be listed for repair. Clone
+// redacts the secret on configured entries and requires non-nil credentials.
+func listedTarget(t madmin.BucketTarget) madmin.BucketTarget {
+	if t.Credentials == nil {
+		return t
+	}
+	return t.Clone()
+}
+
 // ListTargets lists bucket targets across tenant or for individual bucket, and returns
 // results filtered by arnType
 func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType string) (targets []madmin.BucketTarget) {
@@ -250,6 +282,7 @@ func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType str
 		if ts, err := sys.ListBucketTargets(ctx, bucket); err == nil {
 			for _, t := range ts.Targets {
 				if string(t.Type) == arnType || arnType == "" {
+					t.SourceBucket = bucket
 					if hs, ok := h[t.URL().Host]; ok {
 						t.TotalDowntime = hs.offlineDuration
 						t.Online = hs.Online
@@ -260,7 +293,7 @@ func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType str
 							Max:  hs.latency.peak,
 						}
 					}
-					targets = append(targets, t.Clone())
+					targets = append(targets, listedTarget(t))
 				}
 			}
 		}
@@ -268,9 +301,11 @@ func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType str
 	}
 	sys.RLock()
 	defer sys.RUnlock()
-	for _, tgts := range sys.targetsMap {
+	for source, tgts := range sys.targetsMap {
 		for _, t := range tgts {
 			if string(t.Type) == arnType || arnType == "" {
+				// The map key identifies the owning bucket even for older target records.
+				t.SourceBucket = source
 				if hs, ok := h[t.URL().Host]; ok {
 					t.TotalDowntime = hs.offlineDuration
 					t.Online = hs.Online
@@ -281,7 +316,7 @@ func (sys *BucketTargetSys) ListTargets(ctx context.Context, bucket, arnType str
 						Max:  hs.latency.peak,
 					}
 				}
-				targets = append(targets, t.Clone())
+				targets = append(targets, listedTarget(t))
 			}
 		}
 	}
@@ -314,11 +349,55 @@ func (sys *BucketTargetSys) Delete(bucket string) {
 	delete(sys.targetsMap, bucket)
 }
 
-// SetTarget - sets a new minio-go client target for this bucket.
-func (sys *BucketTargetSys) SetTarget(ctx context.Context, bucket string, tgt *madmin.BucketTarget, update bool) error {
-	if !tgt.Type.IsValid() && !update {
+// SetTarget verifies and adds a new remote target.
+func (sys *BucketTargetSys) SetTarget(ctx context.Context, bucket string, tgt *madmin.BucketTarget) error {
+	if !tgt.Type.IsValid() {
 		return BucketRemoteArnTypeInvalid{Bucket: bucket}
 	}
+	return sys.setTarget(ctx, bucket, tgt, nil)
+}
+
+var (
+	errTargetChanged   = errors.New("target changed during verification")
+	errTargetUnchanged = errors.New("target edit no longer applies")
+)
+
+// Unlike the redacted public listing, an internal edit needs a private copy
+// of all credential fields. It may also supply missing credentials.
+func cloneTargetWithCredentials(target madmin.BucketTarget) madmin.BucketTarget {
+	if target.Credentials != nil {
+		creds := *target.Credentials
+		target.Credentials = &creds
+	}
+	return target
+}
+
+// UpdateTarget applies an edit to the current target. Remote verification runs
+// without the target lock. If another writer wins, retry the edit and verify
+// the new combination of settings before publishing its client. The edit must
+// only change the requested fields and may be called more than once.
+func (sys *BucketTargetSys) UpdateTarget(ctx context.Context, bucket, arn string, edit func(*madmin.BucketTarget) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current := sys.GetRemoteBucketTargetByArn(ctx, bucket, arn)
+		if arn == "" || current.Arn != arn {
+			return BucketRemoteTargetNotFound{Bucket: bucket}
+		}
+		next := cloneTargetWithCredentials(current)
+		if err := edit(&next); err != nil {
+			return err
+		}
+		if err := sys.setTarget(ctx, bucket, &next, &current); err != errTargetChanged {
+			return err
+		}
+	}
+}
+
+// A nil previous target means creation. Updates require the same snapshot
+// that was used to prepare the verified target.
+func (sys *BucketTargetSys) setTarget(ctx context.Context, bucket string, tgt, previous *madmin.BucketTarget) error {
 	clnt, err := sys.getRemoteTargetClient(tgt)
 	if err != nil {
 		return BucketRemoteTargetNotFound{Bucket: tgt.TargetBucket, Err: err}
@@ -370,33 +449,58 @@ func (sys *BucketTargetSys) SetTarget(ctx context.Context, bucket string, tgt *m
 		return RemoteTargetConnectionErr{Err: err}
 	}
 
+	// Remote probes above may have spanned a delete/recreate. Publish
+	// only to the bucket for which this replication setup was requested.
+	if at := srExpectedCreated(ctx); !at.IsZero() {
+		obj := newObjectLayerFn()
+		locked, unlock, err := lockBucketName(ctx, obj, bucket)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := verifySRSource(locked, obj, bucket, at); err != nil {
+			return err
+		}
+	}
 	sys.Lock()
 	defer sys.Unlock()
 
 	tgts := sys.targetsMap[bucket]
-	newtgts := make([]madmin.BucketTarget, len(tgts))
-	found := false
+	match := -1
+	var collision error
 	for idx, t := range tgts {
-		if t.Type == tgt.Type {
-			if t.Arn == tgt.Arn {
-				if !update {
-					return BucketRemoteAlreadyExists{Bucket: t.TargetBucket}
-				}
-				newtgts[idx] = *tgt
-				found = true
-				continue
-			}
-			// fail if endpoint is already present in list of targets and not a matching ARN
-			if t.Endpoint == tgt.Endpoint {
+		if t.Type != tgt.Type {
+			continue
+		}
+		if t.Arn == tgt.Arn {
+			if previous == nil {
 				return BucketRemoteAlreadyExists{Bucket: t.TargetBucket}
 			}
+			// Published targets (including their credentials) are immutable.
+			if t != *previous {
+				return errTargetChanged
+			}
+			match = idx
+		} else if t.Endpoint == tgt.Endpoint && collision == nil {
+			// Another ARN may have taken the previous address. First check
+			// whether our target moved or was removed during verification.
+			collision = BucketRemoteAlreadyExists{Bucket: t.TargetBucket}
 		}
-		newtgts[idx] = t
 	}
-	if !found && !update {
-		newtgts = append(newtgts, *tgt)
+	if previous != nil && match < 0 {
+		return BucketRemoteTargetNotFound{Bucket: bucket}
+	}
+	if collision != nil {
+		return collision
 	}
 
+	newtgts := slices.Clone(tgts)
+	stored := cloneTargetWithCredentials(*tgt)
+	if match < 0 {
+		newtgts = append(newtgts, stored)
+	} else {
+		newtgts[match] = stored
+	}
 	sys.targetsMap[bucket] = newtgts
 	sys.arnRemotesMap[tgt.Arn] = arnTarget{Client: clnt}
 	sys.updateBandwidthLimit(bucket, tgt.Arn, tgt.BandwidthLimit)
@@ -510,42 +614,55 @@ func (sys *BucketTargetSys) incTargetErr(bucket, arn string) {
 	}
 }
 
-// GetRemoteTargetClient returns minio-go client for replication target instance
+// GetRemoteTargetClient returns the client for a replication target configured on bucket.
 func (sys *BucketTargetSys) GetRemoteTargetClient(bucket, arn string) *TargetClient {
+	var tgt arnTarget
 	sys.RLock()
-	tgt := sys.arnRemotesMap[arn]
+	// The client cache is shared across buckets. Check membership under the same lock.
+	targets := sys.targetsMap[bucket]
+	for i := range targets {
+		if targets[i].Arn == arn {
+			tgt = sys.arnRemotesMap[arn]
+			break
+		}
+	}
 	sys.RUnlock()
 
 	if tgt.Client != nil {
 		return tgt.Client
 	}
-	defer func() { // lazy refresh remote targets
-		if tgt.Client == nil && !sys.isReloadingTarget(bucket, arn) && (tgt.lastRefresh.Equal(timeSentinel) || tgt.lastRefresh.Before(UTCNow().Add(-5*time.Minute))) {
-			tgts, err := globalBucketMetadataSys.GetBucketTargetsConfig(bucket)
-			if err == nil {
-				sys.markRefreshInProgress(bucket, arn)
-				sys.UpdateAllTargets(bucket, tgts)
-				sys.markRefreshDone(bucket, arn)
-			}
-		}
-		sys.incTargetErr(bucket, arn)
-	}()
+	if !sys.isReloadingTarget(bucket, arn) && (tgt.lastRefresh.Equal(timeSentinel) || tgt.lastRefresh.Before(UTCNow().Add(-5*time.Minute))) {
+		sys.refreshTargets(bucket, arn)
+	}
+	sys.incTargetErr(bucket, arn)
 	return nil
+}
+
+func (sys *BucketTargetSys) refreshTargets(bucket, arn string) {
+	// GetBucketTargetsConfig also installs targets on a disk reload. Read
+	// the metadata without publishing it until we hold the target lock.
+	meta, _, err := globalBucketMetadataSys.GetConfig(GlobalContext, bucket)
+	if err != nil || meta.bucketTargetConfig == nil {
+		return
+	}
+	sys.markRefreshInProgress(bucket, arn)
+	defer sys.markRefreshDone(bucket, arn)
+
+	sys.Lock()
+	defer sys.Unlock()
+	sys.loadTargetsLocked(bucket, meta.bucketTargetConfig)
 }
 
 // GetRemoteBucketTargetByArn returns BucketTarget for a ARN
 func (sys *BucketTargetSys) GetRemoteBucketTargetByArn(ctx context.Context, bucket, arn string) madmin.BucketTarget {
 	sys.RLock()
 	defer sys.RUnlock()
-	var tgt madmin.BucketTarget
 	for _, t := range sys.targetsMap[bucket] {
 		if t.Arn == arn {
-			tgt = t.Clone()
-			tgt.Credentials = t.Credentials
-			return tgt
+			return t
 		}
 	}
-	return tgt
+	return madmin.BucketTarget{}
 }
 
 // NewBucketTargetSys - creates new replication system.
@@ -583,30 +700,38 @@ func (sys *BucketTargetSys) UpdateAllTargets(bucket string, tgts *madmin.BucketT
 	sys.Lock()
 	defer sys.Unlock()
 
-	// Remove existingtarget and arn association
-	if stgts, ok := sys.targetsMap[bucket]; ok {
-		for _, t := range stgts {
-			delete(sys.arnRemotesMap, t.Arn)
-		}
-		delete(sys.targetsMap, bucket)
+	for _, t := range sys.targetsMap[bucket] {
+		delete(sys.arnRemotesMap, t.Arn)
 	}
+	delete(sys.targetsMap, bucket)
+	sys.loadTargetsLocked(bucket, tgts)
+}
 
-	if tgts != nil {
-		for _, tgt := range tgts.Targets {
-			tgtClient, err := sys.getRemoteTargetClient(&tgt)
-			if err != nil {
-				continue
-			}
-			sys.arnRemotesMap[tgt.Arn] = arnTarget{
-				Client:      tgtClient,
-				lastRefresh: UTCNow(),
-			}
-			sys.updateBandwidthLimit(bucket, tgt.Arn, tgt.BandwidthLimit)
+// loadTargetsLocked fills in missing clients. SetTarget and RemoveTarget
+// publish changes before saving metadata, so an existing list, even an empty
+// one, takes precedence over the snapshot read by a lazy refresh.
+func (sys *BucketTargetSys) loadTargetsLocked(bucket string, tgts *madmin.BucketTargets) {
+	targets, loaded := sys.targetsMap[bucket]
+	if !loaded {
+		if tgts == nil || tgts.Empty() {
+			return
 		}
-
-		if !tgts.Empty() {
-			sys.targetsMap[bucket] = tgts.Targets
+		targets = tgts.Targets
+		sys.targetsMap[bucket] = targets
+	}
+	for _, tgt := range targets {
+		if loaded && sys.arnRemotesMap[tgt.Arn].Client != nil {
+			continue
 		}
+		tgtClient, err := sys.getRemoteTargetClient(&tgt)
+		if err != nil {
+			continue
+		}
+		sys.arnRemotesMap[tgt.Arn] = arnTarget{
+			Client:      tgtClient,
+			lastRefresh: UTCNow(),
+		}
+		sys.updateBandwidthLimit(bucket, tgt.Arn, tgt.BandwidthLimit)
 	}
 }
 
@@ -633,6 +758,9 @@ func (sys *BucketTargetSys) set(bucket string, meta BucketMetadata) {
 // Returns a minio-go Client configured to access remote host described in replication target config.
 func (sys *BucketTargetSys) getRemoteTargetClient(tcfg *madmin.BucketTarget) (*TargetClient, error) {
 	config := tcfg.Credentials
+	if config == nil {
+		return nil, errInvalidArgument
+	}
 	creds := credentials.NewStaticV4(config.AccessKey, config.SecretKey, "")
 
 	api, err := minio.New(tcfg.Endpoint, &minio.Options{
@@ -677,6 +805,7 @@ func (sys *BucketTargetSys) getRemoteARN(bucket string, target *madmin.BucketTar
 		if tgt.Type == target.Type &&
 			tgt.TargetBucket == target.TargetBucket &&
 			target.URL().String() == tgt.URL().String() &&
+			tgt.Credentials != nil && target.Credentials != nil &&
 			tgt.Credentials.AccessKey == target.Credentials.AccessKey {
 			return tgt.Arn, true
 		}

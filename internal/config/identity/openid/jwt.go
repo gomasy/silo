@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,48 +33,69 @@ import (
 	"github.com/minio/minio/internal/arn"
 	"github.com/minio/minio/internal/auth"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
-	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
 type publicKeys struct {
 	*sync.RWMutex
-
-	// map of kid to public key
-	pkMap map[string]crypto.PublicKey
+	// Each provider has its own set of keys indexed by key ID.
+	byProvider map[arn.ARN]map[string]crypto.PublicKey
 }
 
-func (pk *publicKeys) parseAndAdd(b io.Reader) error {
+func newPublicKeys() publicKeys {
+	return publicKeys{
+		RWMutex:    &sync.RWMutex{},
+		byProvider: make(map[arn.ARN]map[string]crypto.PublicKey),
+	}
+}
+
+// parseAndReplace publishes a complete key set only after every key decodes.
+// An explicit empty array clears the provider's keys, unlike a missing array.
+func (pk *publicKeys) parseAndReplace(roleARN arn.ARN, b io.Reader) error {
 	var jwk JWKS
-	err := json.NewDecoder(b).Decode(&jwk)
-	if err != nil {
+	dec := json.NewDecoder(b)
+	if err := dec.Decode(&jwk); err != nil {
 		return err
 	}
+	if jwk.Keys == nil {
+		return errors.New("JWKS must contain a keys array")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("unexpected data after JWKS")
+	}
 
+	keys := make(map[string]crypto.PublicKey, len(jwk.Keys))
 	for _, key := range jwk.Keys {
+		if key == nil {
+			return errors.New("JWKS contains a null key")
+		}
 		pkey, err := key.DecodePublicKey()
 		if err != nil {
 			return err
 		}
-		pk.add(key.Kid, pkey)
+		keys[key.Kid] = pkey
 	}
 
+	pk.replace(roleARN, keys)
 	return nil
 }
 
-func (pk *publicKeys) add(keyID string, key crypto.PublicKey) {
+func (pk *publicKeys) replace(roleARN arn.ARN, keys map[string]crypto.PublicKey) {
 	pk.Lock()
 	defer pk.Unlock()
 
-	pk.pkMap[keyID] = key
+	pk.byProvider[roleARN] = keys
 }
 
-func (pk *publicKeys) get(kid string) crypto.PublicKey {
+func (pk *publicKeys) get(roleARN arn.ARN, kid string) crypto.PublicKey {
 	pk.RLock()
 	defer pk.RUnlock()
-	return pk.pkMap[kid]
+	return pk.byProvider[roleARN][kid]
 }
 
-// PopulatePublicKey - populates a new publickey from the JWKS URL.
+// PopulatePublicKey refreshes the selected provider's keys from its JWKS URL.
 func (r *Config) PopulatePublicKey(arn arn.ARN) error {
 	pCfg := r.arnProviderCfgsMap[arn]
 	if pCfg.JWKS.URL == nil || pCfg.JWKS.URL.String() == "" {
@@ -93,7 +115,26 @@ func (r *Config) PopulatePublicKey(arn arn.ARN) error {
 		return errors.New(resp.Status)
 	}
 
-	return r.pubKeys.parseAndAdd(resp.Body)
+	return r.pubKeys.parseAndReplace(arn, resp.Body)
+}
+
+const jwksRefreshInterval = 5 * time.Second
+
+// refreshPublicKey limits on-demand JWKS requests per provider.
+// Waiters retry verification with the shared keys once the fetch completes.
+func (r *Config) refreshPublicKey(roleARN arn.ARN) error {
+	jwks := &r.arnProviderCfgsMap[roleARN].JWKS
+	jwks.refreshMu.Lock()
+	defer jwks.refreshMu.Unlock()
+
+	if time.Since(jwks.lastRefresh) < jwksRefreshInterval {
+		return nil
+	}
+
+	err := r.PopulatePublicKey(roleARN)
+	// Space retries from completion, including failed requests.
+	jwks.lastRefresh = time.Now()
+	return err
 }
 
 // ErrTokenExpired - error token expired
@@ -102,8 +143,16 @@ var (
 )
 
 func updateClaimsExpiry(dsecs string, claims map[string]any) error {
-	expStr := claims["exp"]
-	if expStr == "" {
+	// ID tokens require an expiry even when a session duration is requested.
+	rawExp := claims[expClaim]
+	if rawExp == nil || rawExp == "" {
+		return ErrTokenExpired
+	}
+	exp, err := auth.ExpToInt64(rawExp)
+	if err != nil {
+		return err
+	}
+	if exp == 0 {
 		return ErrTokenExpired
 	}
 
@@ -112,23 +161,48 @@ func updateClaimsExpiry(dsecs string, claims map[string]any) error {
 		return nil
 	}
 
-	if _, err := auth.ExpToInt64(expStr); err != nil {
-		return err
-	}
-
 	defaultExpiryDuration, err := GetDefaultExpiration(dsecs)
 	if err != nil {
 		return err
 	}
 
-	claims["exp"] = time.Now().UTC().Add(defaultExpiryDuration).Unix() // update with new expiry.
+	claims[expClaim] = time.Now().UTC().Add(defaultExpiryDuration).Unix() // update with new expiry.
 	return nil
 }
 
 const (
 	audClaim = "aud"
 	azpClaim = "azp"
+	expClaim = "exp"
+	issClaim = "iss"
+	subClaim = "sub"
+
+	// Match the encoded session token buffer size in internal/jwt.
+	maxIDTokenSize = 64 * 1024
 )
+
+func (p *providerCfg) matchesIssuer(issuer string) bool {
+	expected := p.DiscoveryDoc.Issuer
+	if expected == "" {
+		return false
+	}
+	// Google also issues ID tokens with the scheme omitted. Keep the signed
+	// spelling intact because it is part of the user's identity.
+	return issuer == expected || (expected == "https://accounts.google.com" && issuer == "accounts.google.com")
+}
+
+// matchesClientID reports an exact match and whether the claim has a supported
+// JSON type. Only an array separates IDs. Commas and spaces are part of the ID.
+func (p *providerCfg) matchesClientID(claim any) (matches, ok bool) {
+	switch v := claim.(type) {
+	case string:
+		return p.ClientID != "" && v == p.ClientID, true
+	case []any:
+		return p.ClientID != "" && slices.Contains(v, any(p.ClientID)), true
+	default:
+		return false, false
+	}
+}
 
 // Validate - validates the id_token.
 func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, dsecs string, claims map[string]any) error {
@@ -145,7 +219,7 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 		if !ok {
 			return nil, fmt.Errorf("Invalid kid value %v", jwtToken.Header["kid"])
 		}
-		pubkey := r.pubKeys.get(kid)
+		pubkey := r.pubKeys.get(arn, kid)
 		if pubkey == nil {
 			return nil, fmt.Errorf("No public key found for kid %s", kid)
 		}
@@ -157,12 +231,23 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 		return fmt.Errorf("Role %s does not exist", arn)
 	}
 
+	// Bound the input before decoding claims or retrying with refreshed keys.
+	if len(token) > maxIDTokenSize {
+		return fmt.Errorf("STS JWT token exceeds %d bytes", maxIDTokenSize)
+	}
+
 	mclaims := jwtgo.MapClaims(claims)
+	// The signed token must supply its own issuer and expiry even when the map is reused.
+	delete(mclaims, issClaim)
+	delete(mclaims, expClaim)
 	jwtToken, err := jp.ParseWithClaims(token, &mclaims, keyFuncCallback)
 	if err != nil {
-		// Re-populate the public key in-case the JWKS
-		// pubkeys are refreshed
-		if err = r.PopulatePublicKey(arn); err != nil {
+		// Key rotation can change verification results, but cannot fix
+		// malformed tokens or failed claim checks.
+		if !errors.Is(err, jwtgo.ErrTokenUnverifiable) && !errors.Is(err, jwtgo.ErrTokenSignatureInvalid) {
+			return err
+		}
+		if err = r.refreshPublicKey(arn); err != nil {
 			return err
 		}
 		jwtToken, err = jp.ParseWithClaims(token, &mclaims, keyFuncCallback)
@@ -175,6 +260,11 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 		return ErrTokenExpired
 	}
 
+	// Check the signed issuer before merging any claims from UserInfo.
+	if issuer, ok := mclaims[issClaim].(string); !ok || !pCfg.matchesIssuer(issuer) {
+		return errors.New("STS JWT token `iss` claim must match the configured OpenID issuer")
+	}
+
 	if err = updateClaimsExpiry(dsecs, mclaims); err != nil {
 		return err
 	}
@@ -183,34 +273,14 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 		return err
 	}
 
-	// Validate that matching clientID appears in the aud or azp claims.
-
-	// REQUIRED. Audience(s) that this ID Token is intended for.
-	// It MUST contain the OAuth 2.0 client_id of the Relying Party
-	// as an audience value. It MAY also contain identifiers for
-	// other audiences. In the general case, the aud value is an
-	// array of case sensitive strings. In the common special case
-	// when there is one audience, the aud value MAY be a single
-	// case sensitive
-	audValues, ok := policy.GetValuesFromClaims(mclaims, audClaim)
+	// Require an audience claim. If it names a different client, allow
+	// the configured client to be the authorized party instead.
+	audMatches, ok := pCfg.matchesClientID(mclaims[audClaim])
 	if !ok {
 		return errors.New("STS JWT Token has `aud` claim invalid, `aud` must match configured OpenID Client ID")
 	}
-	if !audValues.Contains(pCfg.ClientID) {
-		// if audience claims is missing, look for "azp" claims.
-		// OPTIONAL. Authorized party - the party to which the ID
-		// Token was issued. If present, it MUST contain the OAuth
-		// 2.0 Client ID of this party. This Claim is only needed
-		// when the ID Token has a single audience value and that
-		// audience is different than the authorized party. It MAY
-		// be included even when the authorized party is the same
-		// as the sole audience. The azp value is a case sensitive
-		// string containing a StringOrURI value
-		azpValues, ok := policy.GetValuesFromClaims(mclaims, azpClaim)
-		if !ok {
-			return errors.New("STS JWT Token has `azp` claim invalid, `azp` must match configured OpenID Client ID")
-		}
-		if !azpValues.Contains(pCfg.ClientID) {
+	if !audMatches {
+		if azpMatches, _ := pCfg.matchesClientID(mclaims[azpClaim]); !azpMatches {
 			return errors.New("STS JWT Token has `azp` claim invalid, `azp` must match configured OpenID Client ID")
 		}
 	}
@@ -220,8 +290,6 @@ func (r *Config) Validate(ctx context.Context, arn arn.ARN, token, accessToken, 
 
 func (r *Config) updateUserinfoClaims(ctx context.Context, arn arn.ARN, accessToken string, claims map[string]any) error {
 	pCfg, ok := r.arnProviderCfgsMap[arn]
-	// If claim user info is enabled, get claims from userInfo
-	// and overwrite them with the claims from JWT.
 	if ok && pCfg.ClaimUserinfo {
 		if accessToken == "" {
 			return errors.New("access_token is mandatory if user_info claim is enabled")
@@ -230,8 +298,16 @@ func (r *Config) updateUserinfoClaims(ctx context.Context, arn arn.ARN, accessTo
 		if err != nil {
 			return err
 		}
+		// OpenID Connect Core 5.3.2 requires an exact subject match before using any UserInfo claims.
+		tokenSub, _ := claims[subClaim].(string)
+		userInfoSub, _ := uclaims[subClaim].(string)
+		if tokenSub == "" || userInfoSub != tokenSub {
+			return errors.New("UserInfo and ID token must have the same non-empty `sub` claim")
+		}
+
+		// UserInfo only supplies claims missing from the ID token.
 		for k, v := range uclaims {
-			if _, ok := claims[k]; !ok { // only add to claims not update it.
+			if _, ok := claims[k]; !ok {
 				claims[k] = v
 			}
 		}

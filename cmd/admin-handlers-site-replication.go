@@ -31,6 +31,7 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/madmin-go/v3"
+	xhttp "github.com/minio/minio/internal/http"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -91,7 +92,13 @@ func (a adminAPIHandlers) SRPeerJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := globalSiteReplicationSys.PeerJoinReq(ctx, joinArg); err != nil {
+	var err error
+	if joinArg.SvcAcctAccessKey == siteReplicatorSvcAcc && joinArg.SvcAcctParent == "" {
+		err = globalSiteReplicationSys.peerRotateReplicator(ctx, joinArg, cred)
+	} else {
+		err = globalSiteReplicationSys.PeerJoinReq(ctx, joinArg, cred)
+	}
+	if err != nil {
 		adminLogIf(ctx, err)
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
@@ -116,27 +123,38 @@ func (a adminAPIHandlers) SRPeerBucketOps(w http.ResponseWriter, r *http.Request
 	default:
 		err = errSRInvalidRequest(errInvalidArgument)
 	case madmin.MakeWithVersioningBktOp:
-		createdAt, cerr := time.Parse(time.RFC3339Nano, strings.TrimSpace(r.Form.Get("createdAt")))
-		if cerr != nil {
-			createdAt = timeSentinel
+		createdAt, errTime := time.Parse(time.RFC3339Nano, strings.TrimSpace(r.Form.Get("createdAt")))
+		if errTime != nil || !createdAt.After(timeSentinel) || !globalSiteReplicationSys.isEnabled() {
+			err = errSRInvalidRequest(errSRStaleBucketCreate)
+			break
 		}
-
-		opts := MakeBucketOptions{
-			LockEnabled:       r.Form.Get("lockEnabled") == "true",
-			VersioningEnabled: r.Form.Get("versioningEnabled") == "true",
-			ForceCreate:       r.Form.Get("forceCreate") == "true",
-			CreatedAt:         createdAt,
-		}
-		err = globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(ctx, bucket, opts)
-	case madmin.ConfigureReplBktOp:
-		err = globalSiteReplicationSys.PeerBucketConfigureReplHandler(ctx, bucket)
-	case madmin.DeleteBucketBktOp, madmin.ForceDeleteBucketBktOp:
-		err = globalSiteReplicationSys.PeerBucketDeleteHandler(ctx, bucket, DeleteBucketOptions{
-			Force:      operation == madmin.ForceDeleteBucketBktOp,
-			SRDeleteOp: getSRBucketDeleteOp(true),
+		err = globalSiteReplicationSys.PeerBucketMakeWithVersioningHandler(ctx, bucket, MakeBucketOptions{
+			LockEnabled: r.Form.Get("lockEnabled") == "true", VersioningEnabled: true, CreatedAt: createdAt, srScope: r.Form.Get("scope"),
 		})
-	case madmin.PurgeDeletedBucketOp:
-		globalSiteReplicationSys.purgeDeletedBucket(ctx, objectAPI, bucket)
+	case madmin.ConfigureReplBktOp:
+		if raw := r.Form.Get("targetCreatedAt"); raw != "" {
+			at, e := time.Parse(time.RFC3339Nano, raw)
+			if e != nil || !at.After(timeSentinel) {
+				err = errSRInvalidRequest(errInvalidArgument)
+				break
+			}
+			ctx = withSRCreation(ctx, at)
+		}
+		err = globalSiteReplicationSys.PeerBucketConfigureReplHandler(ctx, bucket, r.Form["confirmedPeer"]...)
+	case srConditionalDelete:
+		// Do not accept legacy name-only deletes or purges, even from
+		// an older healer which explicitly requested force.
+		d := srBucketDelete{Scope: r.Form.Get("scope")}
+		d.DeletedAt, _ = time.Parse(time.RFC3339Nano, r.Form.Get("deletedAt"))
+		d.TargetCreatedAt, _ = time.Parse(time.RFC3339Nano, r.Form.Get("targetCreatedAt"))
+		if !d.valid() {
+			err = errSRInvalidRequest(errInvalidArgument)
+			break
+		}
+		err = globalSiteReplicationSys.deleteSRBucket(ctx, objectAPI, bucket, &d, false)
+	}
+	if errors.Is(err, errSRBucketConflict) || errors.Is(err, errSRStaleBucketCreate) {
+		err = errSRInvalidRequest(err)
 	}
 	if err != nil {
 		adminLogIf(ctx, err)
@@ -206,6 +224,14 @@ func (a adminAPIHandlers) SRPeerReplicateBucketItem(w http.ResponseWriter, r *ht
 		return
 	}
 
+	if raw := r.Form.Get("targetCreatedAt"); raw != "" {
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || !at.After(timeSentinel) {
+			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, errSRInvalidRequest(errInvalidArgument)), r.URL)
+			return
+		}
+		ctx = withSRCreation(ctx, at)
+	}
 	var item madmin.SRBucketMeta
 	if err := parseJSONBody(ctx, r.Body, &item, ""); err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
@@ -299,8 +325,16 @@ func (a adminAPIHandlers) SRPeerGetIDPSettings(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	idpSettings := globalSiteReplicationSys.GetIDPSettings(ctx)
-	if err := json.NewEncoder(w).Encode(idpSettings); err != nil {
+	settings := srIAMSettings{IDPSettings: globalSiteReplicationSys.GetIDPSettings(ctx), ReplicatorRotation: true}
+	if r.URL.Query().Get("builtins") == "true" {
+		var err error
+		settings.Builtins, err = siteBuiltinPolicies(ctx)
+		if err != nil {
+			writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
+			return
+		}
+	}
+	if err := json.NewEncoder(w).Encode(settings); err != nil {
 		writeErrorResponseJSON(ctx, w, toAdminAPIErr(ctx, err), r.URL)
 		return
 	}
@@ -582,17 +616,42 @@ func (a adminAPIHandlers) SiteReplicationResyncOp(w http.ResponseWriter, r *http
 	writeSuccessResponseJSON(w, body)
 }
 
+// The site performance handlers run without the object layer. Use the same
+// authorization as other site replication peer operations.
+func validateSiteNetPerfReq(w http.ResponseWriter, r *http.Request) bool {
+	ctx := r.Context()
+	if _, code := checkAdminRequestAuth(ctx, r, policy.SiteReplicationOperationAction, ""); code != ErrNone {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+		return false
+	}
+	if !globalSiteReplicationSys.isEnabled() {
+		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+		return false
+	}
+	return true
+}
+
 // SiteReplicationDevNull - everything goes to io.Discard
 // [POST] /minio/admin/v3/site-replication/devnull
 func (a adminAPIHandlers) SiteReplicationDevNull(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+
+	body := r.Body
+	if !validateSiteNetPerfReq(w, r) {
+		return
+	}
+	// Authentication adds a hashing reader. Avoid measuring its overhead for
+	// the unsigned data stream, but honor any supplied payload checksums.
+	if r.Header.Get(xhttp.AmzContentSha256) != unsignedPayload || r.Header.Get(xhttp.ContentMD5) != "" {
+		body = r.Body
+	}
 
 	globalSiteNetPerfRX.Connect()
 	defer globalSiteNetPerfRX.Disconnect()
 
 	connectTime := time.Now()
 	for {
-		n, err := io.CopyN(xioutil.Discard, r.Body, 128*humanize.KiByte)
+		n, err := io.CopyN(xioutil.Discard, body, 128*humanize.KiByte)
 		atomic.AddUint64(&globalSiteNetPerfRX.RX, uint64(n))
 		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 			// If there is a disconnection before globalNetPerfMinDuration (we give a margin of error of 1 sec)
@@ -612,9 +671,13 @@ func (a adminAPIHandlers) SiteReplicationDevNull(w http.ResponseWriter, r *http.
 	}
 }
 
-// SiteReplicationNetPerf - everything goes to io.Discard
+// SiteReplicationNetPerf runs the local part of a site throughput test.
 // [POST] /minio/admin/v3/site-replication/netperf
 func (a adminAPIHandlers) SiteReplicationNetPerf(w http.ResponseWriter, r *http.Request) {
+	if !validateSiteNetPerfReq(w, r) {
+		return
+	}
+
 	durationStr := r.Form.Get(peerRESTDuration)
 	duration, _ := time.ParseDuration(durationStr)
 	if duration < globalNetPerfMinDuration {

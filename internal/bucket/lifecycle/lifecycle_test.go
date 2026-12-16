@@ -31,6 +31,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/google/uuid"
 	"github.com/minio/minio/internal/bucket/object/lock"
+	"github.com/minio/minio/internal/bucket/replication"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -760,6 +761,44 @@ func TestEval(t *testing.T) {
 				t.Fatalf("Expected action: `%v`, got: `%v`", tc.expectedAction, res.Action)
 			}
 		})
+	}
+}
+
+func TestEvalRestoreExpiry(t *testing.T) {
+	now := time.Date(2026, time.January, 5, 0, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	obj := ObjectOpts{Name: "object", ModTime: now.Add(-72 * time.Hour), IsLatest: true, RestoreExpires: past}
+	for _, tc := range []struct {
+		name   string
+		status string
+		latest bool
+		expiry time.Time
+		want   Action
+	}{
+		{"local", "", true, past, NoneAction},
+		{"local noncurrent", "", false, past, NoneAction},
+		{"pending transition", TransitionPending, true, past, NoneAction},
+		{"no restore", TransitionComplete, true, time.Time{}, NoneAction},
+		{"active restore", TransitionComplete, true, now.Add(time.Hour), NoneAction},
+		{"at deadline", TransitionComplete, true, now, NoneAction},
+		{"expired restore", TransitionComplete, true, past, DeleteRestoredAction},
+		{"expired noncurrent restore", TransitionComplete, false, past, DeleteRestoredVersionAction},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := obj
+			opts.TransitionStatus = tc.status
+			opts.IsLatest = tc.latest
+			opts.RestoreExpires = tc.expiry
+			if got := (Lifecycle{}).eval(opts, now, 0); got.Action != tc.want {
+				t.Errorf("got %v, want %v", got.Action, tc.want)
+			}
+		})
+	}
+
+	// A local object with a stale restore date still follows ordinary rules.
+	lc := Lifecycle{Rules: []Rule{{ID: "expire", Status: Enabled, Expiration: Expiration{Days: 1}}}}
+	if got := lc.eval(obj, now, 0); got.Action != DeleteAction || got.RuleID != "expire" {
+		t.Errorf("expected expiration by bucket rule, got %+v", got)
 	}
 }
 
@@ -1536,5 +1575,25 @@ func TestDeleteAllVersions(t *testing.T) {
 	// The earlier upcoming lifecycle event must be picked, i.e rule with id "delmarker-exp-10"
 	if exp := ExpectedExpiryTime(opts.ModTime, 10); exp != event.Due {
 		t.Fatalf("Expected due %v but got %v, ruleID=%v", exp, event.Due, event.RuleID)
+	}
+
+	// Check both overdue expiration and prediction for the same latest marker.
+	now := opts.ModTime.Add(30 * 24 * time.Hour)
+	for _, tc := range []struct {
+		purge replication.VersionPurgeStatusType
+		want  Action
+	}{
+		{"", DelMarkerDeleteAllVersionsAction},
+		{replication.VersionPurgePending, NoneAction},
+		{replication.VersionPurgeFailed, NoneAction},
+		{replication.VersionPurgeComplete, NoneAction},
+	} {
+		opts.VersionPurgeStatus = tc.purge
+		for _, at := range []time.Time{now, {}} {
+			got := evaluator.eval([]ObjectOpts{opts}, at)[0]
+			if got.Action != tc.want {
+				t.Errorf("purge=%q at %v: got %v, want %v", tc.purge, at, got.Action, tc.want)
+			}
+		}
 	}
 }

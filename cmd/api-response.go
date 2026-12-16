@@ -29,6 +29,7 @@ import (
 	"strings"
 
 	"github.com/minio/minio/internal/amztime"
+	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/handlers"
 	"github.com/minio/minio/internal/hash"
@@ -321,7 +322,22 @@ type xmlKeyEntry struct {
 	Value   string `xml:",chardata"`
 }
 
-// MarshalXML - StringMap marshals into XML.
+// validMetadataXMLName accepts HTTP field names that can also serve as
+// unprefixed XML element names.
+func validMetadataXMLName(key string) bool {
+	for i, c := range key {
+		if c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' {
+			continue
+		}
+		if i > 0 && (c == '-' || c == '.' || '0' <= c && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return key != ""
+}
+
+// MarshalXML encodes each representable metadata field as a child element.
 func (s *Metadata) MarshalXML(e *xxml.Encoder, start xxml.StartElement) error {
 	if s == nil {
 		return nil
@@ -336,6 +352,10 @@ func (s *Metadata) MarshalXML(e *xxml.Encoder, start xxml.StartElement) error {
 	}
 
 	for _, item := range s.Items {
+		// The encoder escapes character data but writes element names verbatim.
+		if !validMetadataXMLName(item.Key) {
+			continue
+		}
 		if err := e.Encode(xmlKeyEntry{
 			XMLName: xxml.Name{Local: item.Key},
 			Value:   item.Value,
@@ -519,6 +539,17 @@ func generateListBucketsResponse(buckets []BucketInfo) ListBucketsResponse {
 	return data
 }
 
+// listedObjectMetadata checks each Object Lock permission only when the
+// corresponding state is present on the listed object or version.
+func listedObjectMetadata(object ObjectInfo, check metaCheckFn) map[string]string {
+	canReadRetention := objectlock.GetObjectRetentionMeta(object.UserDefined).Mode.Valid() &&
+		check(object, policy.GetObjectRetentionAction) == ErrNone
+	canReadLegalHold := objectlock.GetObjectLegalHoldMeta(object.UserDefined).Status.Valid() &&
+		check(object, policy.GetObjectLegalHoldAction) == ErrNone
+	visible := objectlock.FilterObjectLockMetadata(object.UserDefined, !canReadRetention, !canReadLegalHold)
+	return cleanReservedKeys(visible)
+}
+
 func cleanReservedKeys(metadata map[string]string) map[string]string {
 	m := cloneMSS(metadata)
 
@@ -603,7 +634,7 @@ func generateListVersionsResponse(ctx context.Context, bucket, prefix, marker, v
 			case crypto.SSEC:
 				content.UserMetadata.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
 			}
-			for k, v := range cleanReservedKeys(object.UserDefined) {
+			for k, v := range listedObjectMetadata(object, metadata) {
 				content.UserMetadata.Set(k, v)
 			}
 			content.Internal = &ObjectInternalInfo{
@@ -737,7 +768,7 @@ func generateListObjectsV2Response(ctx context.Context, bucket, prefix, token, n
 				case crypto.SSEC:
 					content.UserMetadata.Set(xhttp.AmzServerSideEncryptionCustomerAlgorithm, xhttp.AmzEncryptionAES)
 				}
-				for k, v := range cleanReservedKeys(object.UserDefined) {
+				for k, v := range listedObjectMetadata(object, metadata) {
 					content.UserMetadata.Set(k, v)
 				}
 				content.Internal = &ObjectInternalInfo{

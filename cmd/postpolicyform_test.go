@@ -77,6 +77,58 @@ func TestParsePostPolicyForm(t *testing.T) {
 	}
 }
 
+func TestParsePostPolicyFormMixedCaseFields(t *testing.T) {
+	const doc = `{"Expiration":"2030-01-01T00:00:00Z","CONDITIONS":[{"key":"Report.txt"}]}`
+	policy, err := parsePostPolicyForm(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conds := policy.Conditions.Policies
+	if policy.Expiration.Year() != 2030 || len(conds) != 1 || conds[0].Key != "$key" || conds[0].Value != "Report.txt" {
+		t.Fatalf("unexpected policy: %+v", policy)
+	}
+}
+
+func TestSanitizePolicyFieldNames(t *testing.T) {
+	const expiry = `"expiration":"2030-01-01T00:00:00Z"`
+	for _, tc := range []struct {
+		name, doc, wantErr string
+	}{
+		{"conditions", `{` + expiry + `,"Conditions":[],"conditions":[]}`, "multiple conditions"},
+		{"unicode fold", `{` + expiry + `,"conditions":[],"condition\u017f":[]}`, "multiple conditions"},
+		{"expiration", `{` + expiry + `,"EXPIRATION":"2030-01-01T00:00:00Z","conditions":[]}`, "multiple expiration"},
+		{"unknown field", `{` + expiry + `,"conditions":[],"label":"daily"}`, `unknown field "label"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := sanitizePolicy(strings.NewReader(tc.doc))
+			if r != nil || err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected no reader and error containing %q, got %v, %v", tc.wantErr, r, err)
+			}
+		})
+	}
+}
+
+func TestParsePostPolicyFormEscapedConditionName(t *testing.T) {
+	const doc = `{"expiration":"2030-01-01T00:00:00Z","conditions":[{"Label\"A\\B":"Report"}]}`
+	policy, err := parsePostPolicyForm(strings.NewReader(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conds := policy.Conditions.Policies
+	if len(conds) != 1 || conds[0].Operator != policyCondEqual || conds[0].Key != `$label"a\b` || conds[0].Value != "Report" {
+		t.Fatalf("unexpected conditions: %+v", conds)
+	}
+}
+
+func TestSanitizePolicyEncodingError(t *testing.T) {
+	// The decoded upper bound exceeds the finite range of float64.
+	limit := strings.Repeat("9", 310)
+	doc := `{"expiration":"2030-01-01T00:00:00Z","conditions":[["content-length-range",0,` + limit + `]]}`
+	if reader, err := sanitizePolicy(strings.NewReader(doc)); err == nil || reader != nil {
+		t.Fatalf("expected an error and no policy reader, got %v, %v", reader, err)
+	}
+}
+
 type formValues struct {
 	http.Header
 }
@@ -286,12 +338,82 @@ func TestPostPolicyForm(t *testing.T) {
 			}
 
 			errStr := ""
-			err = checkPostPolicy(tt.fv.Header, postPolicyForm)
+			err = checkPostPolicy(tt.fv.Header, postPolicyForm, nil)
 			if err != nil {
 				errStr = err.Error()
 			}
 			if errStr != tt.wantErr {
 				t.Errorf("test: '%s', want error: '%s', got error: '%s'", tt.name, tt.wantErr, errStr)
+			}
+		})
+	}
+}
+
+func TestPostPolicyFanOutConditions(t *testing.T) {
+	const (
+		optIn  = `["starts-with","$` + postPolicyFanOutList + `",""]`
+		prefix = `["starts-with","$key","reports/"]`
+		exact  = `{"key":"reports/day.txt"}`
+	)
+	form := newFormValues().Set("Key", "reports/day.txt")
+	for _, tc := range []struct {
+		name, conditions, destination string
+		wantErr                       bool
+	}{
+		{"exact match", exact + "," + optIn, "reports/day.txt", false},
+		{"prefix match", prefix + "," + optIn, "reports/week.txt", false},
+		{"all key conditions apply", prefix + "," + exact + "," + optIn, "reports/week.txt", true},
+		{"different prefix", prefix + "," + optIn, "summary.txt", true},
+		{"missing list condition", prefix, "reports/day.txt", true},
+		{"missing key condition", optIn, "reports/day.txt", true},
+		{"restricted list value", prefix + `,["eq","$` + postPolicyFanOutList + `",""]`, "reports/day.txt", true},
+		{"restricted list prefix", prefix + `,["starts-with","$` + postPolicyFanOutList + `","{"]`, "reports/day.txt", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"expiration":"` + UTCNow().AddDate(0, 0, 1).Format(iso8601TimeFormat) + `","conditions":[` + tc.conditions + `]}`
+			policy, err := parsePostPolicyForm(strings.NewReader(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entries := []minio.PutObjectFanOutEntry{{Key: tc.destination}}
+			if err := checkPostPolicy(form.Header, policy, entries); (err != nil) != tc.wantErr {
+				t.Fatalf("checkPostPolicy() error = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPostPolicyFormFieldConditions(t *testing.T) {
+	const (
+		digest   = `{"Content-MD5":"1B2M2Y8AsgTpgAmY7PhCfg=="}`
+		metadata = `["eq","$X-Minio-Meta-Appid","reports"]`
+		language = `["starts-with","$Content-Language","en-"]`
+	)
+	for _, tc := range []struct {
+		name, conditions string
+		form             formValues
+		wantErr          bool
+	}{
+		{"matching digest", digest, newFormValues().Set(xhttp.ContentMD5, "1B2M2Y8AsgTpgAmY7PhCfg=="), false},
+		{"missing digest", digest, newFormValues(), true},
+		{"different digest", digest, newFormValues().Set(xhttp.ContentMD5, "XUFAKrxLKna5cZ2REBfFkg=="), true},
+		{"matching metadata", metadata, newFormValues().Set("X-Minio-Meta-Appid", "reports"), false},
+		{"different metadata", metadata, newFormValues().Set("X-Minio-Meta-Appid", "photos"), true},
+		{"matching prefix", language, newFormValues().Set(xhttp.ContentLanguage, "en-GB"), false},
+		{"different prefix", language, newFormValues().Set(xhttp.ContentLanguage, "fr-FR"), true},
+		{"both conditions apply", language + `,{"Content-Language":"en-US"}`, newFormValues().Set(xhttp.ContentLanguage, "en-GB"), true},
+		{"empty prefix", `["starts-with","$Content-Language",""]`, newFormValues(), false},
+		{"explicit condition on optional field", `{"X-Ignore-Note":"draft"}`, newFormValues().Set("X-Ignore-Note", "final"), true},
+		{"prefix unsupported", `["starts-with","$bucket","test"]`, newFormValues().Set("Bucket", "testbucket"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"expiration":"` + UTCNow().AddDate(0, 0, 1).Format(iso8601TimeFormat) + `","conditions":[` + tc.conditions + `]}`
+			policy, err := parsePostPolicyForm(strings.NewReader(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := checkPostPolicy(tc.form.Header, policy, nil); (err != nil) != tc.wantErr {
+				t.Fatalf("checkPostPolicy() error = %v, want error %v", err, tc.wantErr)
 			}
 		})
 	}

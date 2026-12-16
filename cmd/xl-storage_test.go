@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"io"
 	"net/url"
 	"os"
@@ -31,6 +32,200 @@ import (
 
 	"github.com/google/uuid"
 )
+
+func TestRetireStoredParentParts(t *testing.T) {
+	for _, op := range []string{"overwrite", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			z, bucket, router := nullQuorumBackend(t)
+			const parent = "stored-parent"
+			nullQuorumPut(t, z, bucket, parent, bytes.Repeat([]byte("data"), 1<<20), ObjectOptions{})
+			disk := z.serverPools[0].getHashedSet(parent).getDisks()[0]
+			fi, err := disk.ReadVersion(t.Context(), "", bucket, parent, "", ReadOptions{})
+			if err != nil || len(fi.Parts) != 1 {
+				t.Fatalf("parent metadata: parts=%d, err=%v", len(fi.Parts), err)
+			}
+			part := pathJoin(parent, fi.DataDir, "part.1")
+			if _, err = disk.StatInfoFile(t.Context(), bucket, part, false); err != nil {
+				t.Fatal(err)
+			}
+			child := pathJoin(parent, fi.DataDir, "details")
+			content := []byte("independent object")
+			nullQuorumPut(t, z, bucket, child, content, ObjectOptions{})
+			if op == "overwrite" {
+				nullQuorumPut(t, z, bucket, parent, []byte("new parent"), ObjectOptions{})
+			} else if _, err := z.DeleteObject(t.Context(), bucket, parent, ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = disk.StatInfoFile(t.Context(), bucket, part, false); err != errPathNotFound {
+				t.Fatalf("retired part: got %v, want %v", err, errPathNotFound)
+			}
+			rec := nullQuorumRequest(t, router, "GET", makeTestTargetURL("", bucket, child, nil))
+			if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), content) {
+				t.Fatalf("child after %s: HTTP %d, body %q", op, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRenameDataPreservesRollbackManifest(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	ctx := t.Context()
+	const volume, object = "test-bucket", "rollback"
+	if err := disk.MakeVol(ctx, volume); err != nil {
+		t.Fatal(err)
+	}
+	inline := func(data string) FileInfo {
+		fi := newFileInfo(object, 2, 2)
+		fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+		fi.Data, fi.Size = []byte(data), int64(len(data))
+		fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+		fi.SetInlineData()
+		return fi
+	}
+	first, second := inline("first"), inline("other")
+	if err := disk.WriteMetadata(ctx, "", volume, object, first); err != nil {
+		t.Fatal(err)
+	}
+	metaPath := pathJoin(object, xlStorageFormatFile)
+	original, err := disk.ReadAll(ctx, volume, metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := disk.RenameData(ctx, volume, "staging", second, volume, object, RenameOptions{})
+	if err != nil || res.OldDataDir != first.DataDir {
+		t.Fatalf("overwrite: old data directory %q, error %v", res.OldDataDir, err)
+	}
+	backup, err := disk.ReadAll(ctx, volume, pathJoin(object, first.DataDir, xlStorageFormatFileBackup))
+	if err != nil || !bytes.Equal(backup, original) {
+		t.Fatalf("overwrite did not preserve the original manifest: %v", err)
+	}
+	if err := disk.DeleteVersion(ctx, volume, object, second, false, DeleteOptions{UndoWrite: true, OldDataDir: res.OldDataDir}); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := disk.ReadVersion(ctx, "", volume, object, "", ReadOptions{ReadData: true})
+	if err != nil || restored.DataDir != first.DataDir || !bytes.Equal(restored.Data, first.Data) {
+		t.Fatalf("rollback restored data directory %q and contents %q, error %v", restored.DataDir, restored.Data, err)
+	}
+}
+
+func TestXLStorageInlineVersionLifecycle(t *testing.T) {
+	disk, _, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	ctx := t.Context()
+	const bucket = "test-bucket"
+	if err := disk.MakeVol(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range []string{"private", "shared"} {
+		t.Run(object, func(t *testing.T) {
+			// Older inline versions can lack the inline flag.
+			old := newFileInfo(object, 2, 2)
+			old.VersionID, old.DataDir, old.ModTime = mustGetUUID(), mustGetUUID(), UTCNow()
+			old.Erasure.Index, old.Data, old.Size = 1, []byte("first"), 5
+			old.AddObjectPart(1, "", old.Size, old.Size, old.ModTime, nil, nil)
+			other := old
+			other.VersionID, other.Data = mustGetUUID(), []byte("other")
+			if object != "shared" {
+				other.DataDir = mustGetUUID()
+			}
+			for _, fi := range []FileInfo{old, other} {
+				if err := disk.WriteMetadata(ctx, "", bucket, object, fi); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkOtherOnly := func() {
+				t.Helper()
+				raw, err := disk.ReadXL(ctx, bucket, object, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var xl xlMetaV2
+				if err := xl.Load(raw.Buf); err != nil {
+					t.Fatal(err)
+				}
+				if xl.data.entries() != 1 || !bytes.Equal(xl.data.find(other.VersionID), other.Data) {
+					t.Fatal("expected only the other version's inline value")
+				}
+			}
+
+			// Move the version to external storage, then undo that write.
+			next := old
+			next.VersionID = strings.ReplaceAll(old.VersionID, "-", "")
+			next.DataDir, next.Data = mustGetUUID(), nil
+			stage, tx := mustGetUUID(), mustGetUUID()
+			if err := disk.WriteAll(ctx, minioMetaTmpBucket, pathJoin(stage, next.DataDir, "part.1"), []byte("later")); err != nil {
+				t.Fatal(err)
+			}
+			res, err := disk.RenameData(ctx, minioMetaTmpBucket, stage, next, bucket, object, RenameOptions{RetireID: tx})
+			if err != nil || res.OldDataDir != old.DataDir || res.RetireMode != retireBackupOnly {
+				t.Fatalf("retiring inline version: %+v, %v", res, err)
+			}
+			checkOtherOnly()
+			undo := DeleteOptions{UndoWrite: true, OldDataDir: res.OldDataDir, RetireID: tx}
+			if err := disk.DeleteVersion(ctx, bucket, object, next, false, undo); err != nil {
+				t.Fatal(err)
+			}
+			got, err := disk.ReadVersion(ctx, "", bucket, object, old.VersionID, ReadOptions{ReadData: true})
+			if err != nil || got.DataDir != old.DataDir || !bytes.Equal(got.Data, old.Data) {
+				t.Fatalf("restored version: directory %q, data %q, error %v", got.DataDir, got.Data, err)
+			}
+			if err := disk.DeleteVersion(ctx, bucket, object, FileInfo{VersionID: next.VersionID}, false, DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			checkOtherOnly()
+		})
+	}
+}
+
+func TestRemoteRetirementUsesManifestParts(t *testing.T) {
+	disk := newStorageRESTHTTPServerClient(t)
+	ctx := t.Context()
+	const volume, object = "foo", "parent"
+	dir := pathJoin(object, legacyDataDir)
+	backup := pathJoin(dir, xlStorageFormatFileBackup)
+	legacy := getSampleXLMeta(3)
+	legacy.DataDir = legacyDataDir
+	manifest, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// part.2 has already been removed by an interrupted retirement. The
+	// backup identifies parts 1–3. The fourth part and child are independent.
+	for name, body := range map[string][]byte{
+		backup:                         manifest,
+		pathJoin(dir, "part.1"):        []byte("first"),
+		pathJoin(dir, "part.3"):        []byte("third"),
+		pathJoin(dir, "part.4"):        []byte("unclaimed"),
+		pathJoin(dir, "child/xl.meta"): []byte("child metadata"),
+	} {
+		if err := disk.WriteAll(ctx, volume, name, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := disk.Delete(ctx, volume, retainSlash(dir), DeleteOptions{OldDataDir: legacyDataDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{backup, pathJoin(dir, "part.1"), pathJoin(dir, "part.3")} {
+		if _, err := disk.ReadAll(ctx, volume, name); err != errFileNotFound {
+			t.Fatalf("read retired %s: %v", name, err)
+		}
+	}
+	for name, want := range map[string]string{"part.4": "unclaimed", "child/xl.meta": "child metadata"} {
+		body, err := disk.ReadAll(ctx, volume, pathJoin(dir, name))
+		if string(body) != want || err != nil {
+			t.Fatalf("read surviving %s: %q, %v", name, body, err)
+		}
+	}
+}
 
 func TestCheckPathLength(t *testing.T) {
 	// Check path length restrictions are not same on windows/darwin
@@ -1694,9 +1889,20 @@ func TestXLStorageCleanAbandonedInlineData(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Disk entries have independent ownership from inline map entries.
+	child := pathJoin(object, orphan, "child")
+	childInfo := newFileInfo(child, 2, 2)
+	childInfo.Erasure.Index, childInfo.ModTime = 1, UTCNow()
+	if err := disk.WriteMetadata(ctx, "", volume, child, childInfo); err != nil {
+		t.Fatal(err)
+	}
+
 	for pass := 1; pass <= 2; pass++ {
 		if err := disk.CleanAbandonedData(ctx, volume, object); err != nil {
 			t.Fatalf("cleanup %d: %v", pass, err)
+		}
+		if _, err := disk.ReadVersion(ctx, "", volume, child, "", ReadOptions{}); err != nil {
+			t.Fatalf("child metadata after cleanup %d: %v", pass, err)
 		}
 		raw, err := disk.ReadAll(ctx, volume, metaPath)
 		if err != nil {
@@ -1715,6 +1921,66 @@ func TestXLStorageCleanAbandonedInlineData(t *testing.T) {
 				t.Fatalf("after cleanup %d, read version %s: got %q, %v; want %q", pass, v.id, fi.Data, err, v.body)
 			}
 		}
+	}
+}
+
+// A metadata reader may still have the old file open while a new snapshot
+// is published. Keep a link to that file so this check needs no timing race.
+func TestXLStorageMetadataSnapshot(t *testing.T) {
+	for _, op := range []string{"write", "cleanup"} {
+		t.Run(op, func(t *testing.T) {
+			disk, root, err := newXLStorageTestSetup(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+			ctx := t.Context()
+			const volume, object = "test-bucket", "snapshot"
+			if err := disk.MakeVol(ctx, volume); err != nil {
+				t.Fatal(err)
+			}
+			fi := newFileInfo(object, 2, 2)
+			fi.VersionID, fi.DataDir = mustGetUUID(), mustGetUUID()
+			fi.Erasure.Index, fi.ModTime = 1, UTCNow()
+			var meta xlMetaV2
+			if err := meta.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			if op == "cleanup" {
+				meta.data.replace(mustGetUUID(), []byte("abandoned"))
+			}
+			before, err := meta.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := pathJoin(object, xlStorageFormatFile)
+			if err := disk.WriteAll(ctx, volume, path, before); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := pathJoin(root, "old-metadata")
+			if err := os.Link(pathJoin(root, volume, path), snapshot); err != nil {
+				t.Fatal(err)
+			}
+			if op == "cleanup" {
+				err = disk.CleanAbandonedData(ctx, volume, object)
+			} else {
+				fi.Metadata = map[string]string{"x-amz-meta-stage": "new"}
+				err = disk.WriteMetadata(ctx, "", volume, object, fi)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := disk.ReadAll(ctx, volume, path)
+			if err != nil || bytes.Equal(after, before) {
+				t.Fatalf("new metadata not published: %v", err)
+			}
+			if _, err := disk.ReadVersion(ctx, "", volume, object, fi.VersionID, ReadOptions{}); err != nil {
+				t.Fatalf("version lost: %v", err)
+			}
+			if old, err := os.ReadFile(snapshot); err != nil || !bytes.Equal(old, before) {
+				t.Fatalf("previously published metadata changed in place: %v", err)
+			}
+		})
 	}
 }
 
@@ -1896,6 +2162,62 @@ func TestXLStorageStatInfoFile(t *testing.T) {
 			t.Errorf("TestXLStorage case %d: Expected: \"%s\", got: \"%s\"", i+1, testCase.expectedErr, err)
 		}
 	}
+}
+
+func TestXLStorageStatInfoFileGlob(t *testing.T) {
+	const volume = "foo"
+	check := func(t *testing.T, disk StorageAPI) {
+		t.Helper()
+		ctx := t.Context()
+		const name = "reports/2026/.summary.txt"
+		if err := disk.AppendFile(ctx, volume, name, []byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		for _, pattern := range []string{"reports/*/*.txt", "reports/**/.summary.txt", "reports/**.summary.txt"} {
+			got, err := disk.StatInfoFile(ctx, volume, pattern, true)
+			if err != nil || len(got) != 1 || got[0].Name != name || got[0].Size != 4 {
+				t.Errorf("StatInfoFile(%q) = %+v, %v, want %q with size 4", pattern, got, err, name)
+			}
+		}
+
+		for _, tc := range []struct{ volume, path string }{
+			{volume, "unused**.."},
+			{volume, "unused**.**file"},
+			{"unused**..", "file"},
+		} {
+			got, err := disk.StatInfoFile(ctx, tc.volume, tc.path, true)
+			if err != errFileAccessDenied || len(got) != 0 {
+				t.Errorf("StatInfoFile(%q, %q) = %+v, %v, want no matches and %v", tc.volume, tc.path, got, err, errFileAccessDenied)
+			}
+		}
+
+		// Asterisks are literal filename characters when globbing is off.
+		if runtime.GOOS != globalWindowsOSName {
+			const literal = "reports/.**"
+			if err := disk.AppendFile(ctx, volume, literal, []byte("literal")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := disk.StatInfoFile(ctx, volume, literal, false)
+			if err != nil || len(got) != 1 || got[0].Name != literal {
+				t.Errorf("literal StatInfoFile(%q) = %+v, %v", literal, got, err)
+			}
+		}
+	}
+
+	t.Run("local", func(t *testing.T) {
+		disk, _, err := newXLStorageTestSetup(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer disk.Close()
+		if err := disk.MakeVol(t.Context(), volume); err != nil {
+			t.Fatal(err)
+		}
+		check(t, disk)
+	})
+	t.Run("REST", func(t *testing.T) {
+		check(t, newStorageRESTHTTPServerClient(t))
+	})
 }
 
 // Test xlStorage.VerifyFile()

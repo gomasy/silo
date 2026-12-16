@@ -29,13 +29,8 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
-// Validate all the ListObjects query arguments, returns an APIErrorCode
-// if one of the args do not meet the required conditions.
-// Special conditions required by MinIO server are as below
-//   - delimiter if set should be equal to '/', otherwise the request is rejected.
-//   - marker if set should have a common prefix with 'prefix' param, otherwise
-//     the request is rejected.
-func validateListObjectsArgs(prefix, marker, delimiter, encodingType string, maxKeys int) APIErrorCode {
+// validateListObjectsArgs validates the common bucket-listing parameters.
+func validateListObjectsArgs(prefix, encodingType string, maxKeys int) APIErrorCode {
 	// Max keys cannot be negative.
 	if maxKeys < 0 {
 		return ErrInvalidMaxKeys
@@ -48,12 +43,8 @@ func validateListObjectsArgs(prefix, marker, delimiter, encodingType string, max
 		}
 	}
 
-	if !IsValidObjectPrefix(prefix) {
+	if invalidListBound(prefix) {
 		return ErrInvalidObjectName
-	}
-
-	if marker != "" && !HasPrefix(marker, prefix) {
-		return ErrNotImplemented
 	}
 
 	return ErrNone
@@ -90,13 +81,14 @@ func (api objectAPIHandlers) listObjectVersionsHandler(w http.ResponseWriter, r 
 	}
 	var checkObjMeta metaCheckFn
 	if metadata {
+		authCtx := withObjectConditions(ctx, r)
 		checkObjMeta = func(obj ObjectInfo, action policy.Action) (s3Err APIErrorCode) {
 			vid := obj.VersionID
 			if vid == "" {
 				vid = nullVersionID
 			}
 			return withScopedReqObject(ctx, bucket, obj.Name, vid, func() APIErrorCode {
-				return authorizeVersionedRequestWithExistingTags(ctx, r, action, vid, obj.UserTags)
+				return authorizeVersionedRequestWithExistingTags(authCtx, r, action, vid, obj.UserTags)
 			})
 		}
 	}
@@ -110,7 +102,7 @@ func (api objectAPIHandlers) listObjectVersionsHandler(w http.ResponseWriter, r 
 	}
 
 	// Validate the query params before beginning to serve the request.
-	if s3Error := validateListObjectsArgs(prefix, marker, delimiter, encodingType, maxkeys); s3Error != ErrNone {
+	if s3Error := validateListObjectsArgs(prefix, encodingType, maxkeys); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
@@ -182,9 +174,10 @@ func (api objectAPIHandlers) listObjectsV2Handler(ctx context.Context, w http.Re
 
 	var checkObjMeta metaCheckFn
 	if metadata {
+		authCtx := withObjectConditions(ctx, r)
 		checkObjMeta = func(obj ObjectInfo, action policy.Action) (s3Err APIErrorCode) {
 			return withScopedReqObject(ctx, bucket, obj.Name, "", func() APIErrorCode {
-				return authorizeVersionedRequestWithExistingTags(ctx, r, action, "", obj.UserTags)
+				return authorizeVersionedRequestWithExistingTags(authCtx, r, action, "", obj.UserTags)
 			})
 		}
 	}
@@ -198,7 +191,7 @@ func (api objectAPIHandlers) listObjectsV2Handler(ctx context.Context, w http.Re
 	}
 
 	// Validate the query params before beginning to serve the request.
-	if s3Error := validateListObjectsArgs(prefix, token, delimiter, encodingType, maxKeys); s3Error != ErrNone {
+	if s3Error := validateListObjectsArgs(prefix, encodingType, maxKeys); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
@@ -209,7 +202,11 @@ func (api objectAPIHandlers) listObjectsV2Handler(ctx context.Context, w http.Re
 	)
 
 	if r.Header.Get(xMinIOExtract) == "true" && strings.Contains(prefix, archivePattern) {
-		// Initiate a list objects operation inside a zip file based in the input params
+		// Archive listing derives a physical object name from the prefix.
+		if !IsValidObjectPrefix(prefix) {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidObjectName), r.URL)
+			return
+		}
 		listObjectsV2Info, err = listObjectsV2InArchive(ctx, objectAPI, bucket, prefix, token, delimiter, maxKeys, startAfter, r)
 	} else {
 		// Initiate a list objects operation based on the input params.
@@ -305,7 +302,7 @@ func (api objectAPIHandlers) ListObjectsV1Handler(w http.ResponseWriter, r *http
 	}
 
 	// Validate all the query params before beginning to serve the request.
-	if s3Error := validateListObjectsArgs(prefix, marker, delimiter, encodingType, maxKeys); s3Error != ErrNone {
+	if s3Error := validateListObjectsArgs(prefix, encodingType, maxKeys); s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}

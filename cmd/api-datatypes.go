@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"encoding/xml"
+	"errors"
 	"time"
 )
 
@@ -34,6 +35,7 @@ type DeletedObject struct {
 	ReplicationState ReplicationState `xml:"-"`
 
 	found bool // the object was found during deletion
+	noOp  bool // a successful delete with no observed mutation
 }
 
 // DeleteMarkerMTime is an embedded type containing time.Time for XML marshal
@@ -56,15 +58,16 @@ type ObjectV struct {
 	VersionID  string `xml:"VersionId"`
 }
 
-// ObjectToDelete carries key name for the object to delete.
+// ObjectToDelete identifies an object to delete by key and optional version ID.
 type ObjectToDelete struct {
 	ObjectV
-	// Replication status of DeleteMarker
-	DeleteMarkerReplicationStatus string `xml:"DeleteMarkerReplicationStatus"`
+
+	// Replication state is computed by the server and excluded from DeleteObjects XML.
+	DeleteMarkerReplicationStatus string `xml:"-"`
 	// Status of versioned delete (of object or DeleteMarker)
-	VersionPurgeStatus VersionPurgeStatusType `xml:"VersionPurgeStatus"`
-	// VersionPurgeStatuses holds the internal
-	VersionPurgeStatuses string `xml:"VersionPurgeStatuses"`
+	VersionPurgeStatus VersionPurgeStatusType `xml:"-"`
+	// VersionPurgeStatuses holds the per-target purge statuses.
+	VersionPurgeStatuses string `xml:"-"`
 	// ReplicateDecisionStr stringified representation of replication decision
 	ReplicateDecisionStr string `xml:"-"`
 }
@@ -76,10 +79,31 @@ type createBucketLocationConfiguration struct {
 	Location string   `xml:"LocationConstraint"`
 }
 
+// Allow 8 KiB per entry for a 1024-byte key with XML escaping, version ID and markup.
+const maxDeleteRequestSize = maxDeleteList * 8 * 1024
+
+var errTooManyDeleteObjects = errors.New("too many objects in DeleteObjects request")
+
 // DeleteObjectsRequest - xml carrying the object key names which needs to be deleted.
 type DeleteObjectsRequest struct {
 	// Element to enable quiet mode for the request
 	Quiet bool
 	// List of objects to be deleted
-	Objects []ObjectToDelete `xml:"Object"`
+	Objects deleteObjectsList `xml:"Object"`
+}
+
+type deleteObjectsList []ObjectToDelete
+
+// UnmarshalXML is called for each Object element. Stop before decoding an
+// extra entry so the request and its audit context stay within maxDeleteList.
+func (objects *deleteObjectsList) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if len(*objects) >= maxDeleteList {
+		return errTooManyDeleteObjects
+	}
+	var object ObjectToDelete
+	if err := d.DecodeElement(&object, &start); err != nil {
+		return err
+	}
+	*objects = append(*objects, object)
+	return nil
 }

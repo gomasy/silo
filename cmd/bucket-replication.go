@@ -343,7 +343,42 @@ func isStandardHeader(matchHeaderKey string) bool {
 	return equals(matchHeaderKey, standardHeaders...)
 }
 
-// returns whether object version is a deletemarker and if object qualifies for replication
+// deleteReplicationRules selects the highest priority matching rule for
+// each destination, both at registration and after a worker's lock wait.
+// A marker has no tags. Only a target recorded when the data tags were
+// available can resume a tag-filtered creation. An unconditional rule with
+// higher priority can still disable it.
+func deleteReplicationRules(cfg *replication.Config, opts replication.ObjectOpts, recorded map[string]replication.StatusType) (dsc ReplicateDecision) {
+	dsc.roleArn = cfg.RoleArn
+	priority := make(map[string]int)
+	for _, rule := range cfg.Rules {
+		arn := rule.Destination.ARN
+		if cfg.RoleArn != "" {
+			arn = cfg.RoleArn
+		}
+		if rule.Status != replication.Enabled || opts.TargetArn != "" && opts.TargetArn != arn ||
+			opts.ExistingObject && rule.ExistingObjectReplication.Status == replication.Disabled ||
+			!strings.HasPrefix(opts.Name, rule.Prefix()) {
+			continue
+		}
+		if prev, ok := priority[arn]; ok && prev >= rule.Priority {
+			continue
+		}
+		marker := opts.VersionID == ""
+		enabled := rule.DeleteReplication.Status == replication.Enabled
+		if marker {
+			enabled = rule.DeleteMarkerReplication.Status == replication.Enabled
+		}
+		resume := marker && enabled && opts.UserTags == "" && !recorded[arn].Empty()
+		if !resume && !rule.Filter.TestTags(opts.UserTags) {
+			continue
+		}
+		priority[arn] = rule.Priority
+		dsc.Set(newReplicateTargetDecision(arn, enabled, false))
+	}
+	return dsc
+}
+
 func checkReplicateDelete(ctx context.Context, bucket string, dobj ObjectToDelete, oi ObjectInfo, delOpts ObjectOptions, gerr error) (dsc ReplicateDecision) {
 	rcfg, err := getReplicationConfig(ctx, bucket)
 	if err != nil || rcfg == nil {
@@ -359,51 +394,28 @@ func checkReplicateDelete(ctx context.Context, bucket string, dobj ObjectToDelet
 	if !delOpts.Versioned {
 		return dsc
 	}
-	opts := replication.ObjectOpts{
-		Name:         dobj.ObjectName,
-		SSEC:         crypto.SSEC.IsEncrypted(oi.UserDefined),
-		UserTags:     oi.UserTags,
-		DeleteMarker: oi.DeleteMarker,
-		VersionID:    dobj.VersionID,
-		OpType:       replication.DeleteReplicationType,
-	}
-	tgtArns := rcfg.FilterTargetArns(opts)
-	dsc.targetsMap = make(map[string]replicateTargetDecision, len(tgtArns))
-	if len(tgtArns) == 0 {
+	// A lookup of an addressed marker or pending purge also returns
+	// usable metadata with the error.
+	pendingPurge := dobj.VersionID != "" && oi.VersionPurgeStatus.Pending()
+	if gerr != nil && !oi.DeleteMarker && !pendingPurge {
 		return dsc
 	}
-	var sync, replicate bool
-	for _, tgtArn := range tgtArns {
-		opts.TargetArn = tgtArn
-		replicate = rcfg.Replicate(opts)
-		// when incoming delete is removal of a delete marker(a.k.a versioned delete),
-		// GetObjectInfo returns extra information even though it returns errFileNotFound
-		if gerr != nil {
-			validReplStatus := false
-			switch oi.TargetReplicationStatus(tgtArn) {
-			case replication.Pending, replication.Completed, replication.Failed:
-				validReplStatus = true
+	var recorded map[string]replication.StatusType
+	if oi.DeleteMarker && oi.VersionPurgeStatusInternal == "" && dobj.VersionID == "" {
+		recorded = replicationStatusesMap(oi.ReplicationStatusInternal)
+	}
+	dsc = deleteReplicationRules(rcfg, replication.ObjectOpts{
+		Name: dobj.ObjectName, UserTags: oi.UserTags, VersionID: dobj.VersionID,
+	}, recorded)
+	// A matching rule creates an obligation even when its client is
+	// temporarily missing. The client only determines sync mode.
+	if gerr == nil {
+		for arn, entry := range dsc.targetsMap {
+			if tgt := globalBucketTargetSys.GetRemoteTargetClient(bucket, arn); tgt != nil {
+				entry.Synchronous = tgt.replicateSync
+				dsc.Set(entry)
 			}
-			if oi.DeleteMarker && (validReplStatus || replicate) {
-				dsc.Set(newReplicateTargetDecision(tgtArn, replicate, sync))
-				continue
-			}
-			// can be the case that other cluster is down and duplicate `mc rm --vid`
-			// is issued - this still needs to be replicated back to the other target
-			if !oi.VersionPurgeStatus.Empty() {
-				replicate = oi.VersionPurgeStatus == replication.VersionPurgePending || oi.VersionPurgeStatus == replication.VersionPurgeFailed
-				dsc.Set(newReplicateTargetDecision(tgtArn, replicate, sync))
-			}
-			continue
 		}
-		tgt := globalBucketTargetSys.GetRemoteTargetClient(bucket, tgtArn)
-		// the target online status should not be used here while deciding
-		// whether to replicate deletes as the target could be temporarily down
-		tgtDsc := newReplicateTargetDecision(tgtArn, false, false)
-		if tgt != nil {
-			tgtDsc = newReplicateTargetDecision(tgtArn, replicate, tgt.replicateSync)
-		}
-		dsc.Set(tgtDsc)
 	}
 	return dsc
 }
@@ -451,18 +463,24 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		DeleteMarker: dobj.DeleteMarker,
 	}
 
-	rcfg, err := getReplicationConfig(ctx, bucket)
-	if err != nil || rcfg == nil {
-		replLogOnceIf(ctx, fmt.Errorf("unable to obtain replication config for bucket: %s: err: %s", bucket, err), bucket)
-		sendReplicationNotTrackedEvent(bucket, delObjInfo)
-		return replicatedInfos{}
-	}
 	dsc, err := parseReplicateDecision(ctx, bucket, dobj.ReplicationState.ReplicateDecisionStr)
 	if err != nil {
 		replLogOnceIf(ctx, fmt.Errorf("unable to parse replication decision parameters for bucket: %s, err: %s, decision: %s",
 			bucket, err, dobj.ReplicationState.ReplicateDecisionStr), dobj.ReplicationState.ReplicateDecisionStr)
 		sendReplicationNotTrackedEvent(bucket, delObjInfo)
 		return replicatedInfos{}
+	}
+
+	if versionID == "" || (dobj.VersionID != "" && dobj.VersionID != versionID) ||
+		(!isPurge && dobj.ReplicationState.VersionPurgeStatusInternal != "") {
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
+		return replicatedInfos{}
+	}
+	for arn, entry := range dsc.targetsMap {
+		if arn == "" || entry.Arn != arn {
+			sendReplicationNotTrackedEvent(bucket, delObjInfo)
+			return replicatedInfos{}
+		}
 	}
 
 	// Lock the object name before starting replication operation.
@@ -492,6 +510,50 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		}
 	}
 
+	rcfg, err := getReplicationConfig(ctx, bucket)
+	if err != nil || rcfg == nil {
+		replLogOnceIf(ctx, fmt.Errorf("unable to obtain replication config for bucket: %s: err: %s", bucket, err), bucket)
+		sendReplicationNotTrackedEvent(bucket, delObjInfo)
+		return replicatedInfos{}
+	}
+
+	// Re-evaluate the current rules after waiting for the replication
+	// lock. Only tag-filtered purges need another source metadata read.
+	filter := replication.ObjectOpts{
+		Name: dobj.ObjectName, TargetArn: dobj.TargetArn, OpType: replication.DeleteReplicationType,
+		ExistingObject: dobj.OpType == replication.ExistingObjectReplicationType,
+	}
+	// As in deleteRuleVersion, preserve the pre-existing rule for
+	// untracked markers without changing the operation on the wire.
+	if isPurge || filter.ExistingObject && dobj.ReplicationState.ReplicationStatusInternal == "" {
+		filter.VersionID = versionID
+	}
+	if isPurge {
+		for _, rule := range rcfg.Rules {
+			if rule.Status != replication.Enabled || !strings.HasPrefix(dobj.ObjectName, rule.Prefix()) ||
+				rule.Filter.Tag.IsEmpty() && len(rule.Filter.And.Tags) == 0 {
+				continue
+			}
+			oi, err := objectAPI.GetObjectInfo(ctx, bucket, dobj.ObjectName, ObjectOptions{VersionID: versionID, Versioned: true})
+			if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+				return replicatedInfos{}
+			}
+			if err != nil && !isErrMethodNotAllowed(err) || oi.VersionID != versionID {
+				dobj.RetryCount++
+				globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
+				sendReplicationNotTrackedEvent(bucket, delObjInfo)
+				return replicatedInfos{}
+			}
+			filter.UserTags = oi.UserTags
+			break
+		}
+	}
+	active := deleteReplicationRules(rcfg, filter, dobj.ReplicationState.Targets)
+	missingClient := false
+	update := deleteReplicationUpdate{
+		purge: isPurge, role: rcfg.RoleArn, queued: dobj.ReplicationState,
+		selected: make(map[string]bool, len(dsc.targetsMap)),
+	}
 	rinfos := replicatedInfos{Targets: make([]replicatedTargetInfo, 0, len(dsc.targetsMap))}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -503,17 +565,40 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 		if dobj.TargetArn != "" && dobj.TargetArn != tgtEntry.Arn {
 			continue
 		}
-		tgtClnt := globalBucketTargetSys.GetRemoteTargetClient(bucket, tgtEntry.Arn)
+		arn := tgtEntry.Arn
+		// Ordinary recovery can only resume the recorded targets. A
+		// marker no longer has the data version's tags to reconstruct
+		// exclusions. Existing-object resync has its own target decision.
+		if dobj.OpType == replication.HealReplicationType {
+			rs := dobj.ReplicationState
+			if isPurge && len(rs.PurgeTargets) > 0 && rs.PurgeTargets[arn].Empty() ||
+				!isPurge && len(rs.Targets) > 0 && rs.Targets[arn].Empty() {
+				continue
+			}
+		}
+		update.selected[arn] = active.targetsMap[arn].Replicate
+		// A shortcut based on the queued snapshot is not a new receipt.
+		if !update.selected[arn] || dobj.hasDeleteReceipt(arn) {
+			continue
+		}
+		tgtClnt := globalBucketTargetSys.GetRemoteTargetClient(bucket, arn)
 		if tgtClnt == nil {
-			// Skip stale targets if any and log them to be missing at least once.
+			missingClient = true
 			replLogOnceIf(ctx, fmt.Errorf("failed to get target for bucket:%s arn:%s", bucket, tgtEntry.Arn), tgtEntry.Arn)
 			sendReplicationNotTrackedEvent(bucket, delObjInfo)
+			continue
+		}
+		if dobj.ResetID != "" && tgtClnt.ResetID != "" && dobj.ResetID != tgtClnt.ResetID {
+			update.selected[arn] = false // A newer reset superseded this task.
 			continue
 		}
 		wg.Add(1)
 		go func(tgt *TargetClient) {
 			defer wg.Done()
 			tgtInfo := replicateDeleteToTarget(ctx, dobj, tgt)
+			if dobj.OpType != replication.ExistingObjectReplicationType || dobj.ResetID == "" || dobj.ResetID != tgt.ResetID {
+				tgtInfo.ResyncTimestamp = ""
+			}
 
 			mu.Lock()
 			rinfos.Targets = append(rinfos.Targets, tgtInfo)
@@ -522,60 +607,70 @@ func replicateDelete(ctx context.Context, dobj DeletedObjectReplicationInfo, obj
 	}
 	wg.Wait()
 
-	replicationStatus = rinfos.ReplicationStatus()
-	prevStatus := dobj.DeleteMarkerReplicationStatus()
-
-	if isPurge {
-		prevStatus = purgeReplicationStatus(dobj.VersionPurgeStatus())
-		replicationStatus = purgeReplicationStatus(rinfos.VersionPurgeStatus())
+	// Even a nonempty decision can yield no target results. Writing back
+	// a version ID with empty replication state can purge the source version.
+	if len(rinfos.Targets) == 0 {
+		if missingClient {
+			dobj.RetryCount++
+			globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
+		}
+		return rinfos
 	}
 
-	// to decrement pending count later.
-	for _, rinfo := range rinfos.Targets {
-		status, previous := rinfo.ReplicationStatus, rinfo.PrevReplicationStatus
-		if isPurge {
-			status = purgeReplicationStatus(rinfo.VersionPurgeStatus)
-			previous = purgeReplicationStatus(dobj.ReplicationState.PurgeTargets[rinfo.Arn])
+	// Only the object write lock protects the source against foreground
+	// deletes. Pass the delta down and decide completion after it commits.
+	update.results = rinfos
+	opts := ObjectOptions{
+		VersionID:        versionID,
+		deleteUpdate:     &update,
+		MTime:            dobj.DeleteMarkerMTime.Time,
+		Versioned:        globalBucketVersioningSys.PrefixEnabled(bucket, dobj.ObjectName),
+		VersionSuspended: globalBucketVersioningSys.Suspended(bucket),
+	}
+	if isPurge {
+		opts.DeleteReplication.VersionPurgeStatusInternal = dobj.ReplicationState.VersionPurgeStatusInternal
+		opts.DeleteReplication.PurgeTargets = dobj.ReplicationState.PurgeTargets
+	}
+	dobjInfo, err := objectAPI.DeleteObject(ctx, bucket, dobj.ObjectName, opts)
+	if err == nil && len(update.after) == 0 {
+		err = errInvalidDeleteProgress
+	}
+	rinfos.deleteCommitErr = err
+	if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
+		return rinfos
+	}
+	if err != nil {
+		replicationStatus = replication.Failed
+		dobj.RetryCount++
+		globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
+		sendReplicationEvent(event.ObjectReplicationFailed, bucket, delObjInfo)
+		return rinfos
+	}
+
+	replicationStatus = getCompositeReplicationStatus(update.after)
+	failed := false
+	for _, result := range rinfos.Targets {
+		failed = failed || result.Err != nil && (dobj.OpType == replication.ExistingObjectReplicationType || update.after[result.Arn] == replication.Failed)
+		status, previous := update.after[result.Arn], update.before[result.Arn]
+		if previous.Empty() {
+			previous = replication.Pending
 		}
 		if status != previous {
-			globalReplicationStats.Load().Update(dobj.Bucket, rinfo, status, previous)
+			globalReplicationStats.Load().Update(bucket, result, status, previous)
 		}
 	}
-
-	eventName := event.ObjectReplicationComplete
-	if replicationStatus == replication.Failed {
-		eventName = event.ObjectReplicationFailed
+	if update.retry {
 		dobj.RetryCount++
 		globalReplicationPool.Get().queueMRFSave(dobj.ToMRFEntry())
 	}
-	drs := getReplicationState(rinfos, dobj.ReplicationState, dobj.VersionID)
-	if isPurge {
-		// A purge must not rewrite the marker's creation/replica metadata.
-		// Multiple serialized empty target statuses can parse as nonempty,
-		// so explicitly send an empty creation update to the metadata writer.
-		drs.ReplicationStatusInternal = ""
-		drs.Targets = nil
-		drs.ReplicaStatus = ""
-	}
-	if replicationStatus != prevStatus {
-		drs.ReplicationTimeStamp = UTCNow()
-	}
-
-	dobjInfo, err := objectAPI.DeleteObject(ctx, bucket, dobj.ObjectName, ObjectOptions{
-		VersionID:         versionID,
-		MTime:             dobj.DeleteMarkerMTime.Time,
-		DeleteReplication: drs,
-		Versioned:         globalBucketVersioningSys.PrefixEnabled(bucket, dobj.ObjectName),
-		// Objects matching prefixes should not leave delete markers,
-		// dramatically reduces namespace pollution while keeping the
-		// benefits of replication, make sure to apply version suspension
-		// only at bucket level instead.
-		VersionSuspended: globalBucketVersioningSys.Suspended(bucket),
-	})
-	if err != nil && !isErrVersionNotFound(err) { // VersionNotFound would be reported by pool that object version is missing on.
-		sendReplicationEvent(eventName, bucket, delObjInfo)
-	} else {
-		sendReplicationEvent(eventName, bucket, dobjInfo)
+	switch {
+	case failed:
+		// A failed reset must not masquerade as a successful attempt in
+		// the audit log just because the original operation succeeded.
+		replicationStatus = replication.Failed
+		sendReplicationEvent(event.ObjectReplicationFailed, bucket, dobjInfo)
+	case replicationStatus == replication.Completed && getCompositeReplicationStatus(update.before) != replication.Completed:
+		sendReplicationEvent(event.ObjectReplicationComplete, bucket, dobjInfo)
 	}
 	return rinfos
 }
@@ -592,6 +687,18 @@ func sendReplicationEvent(eventName event.Name, bucket string, obj ObjectInfo) {
 
 func sendReplicationNotTrackedEvent(bucket string, obj ObjectInfo) {
 	sendReplicationEvent(event.ObjectReplicationNotTracked, bucket, obj)
+}
+
+// A reset must establish its own result, even for a target that already
+// acknowledged the original operation.
+func (di DeletedObjectReplicationInfo) hasDeleteReceipt(arn string) bool {
+	if di.OpType == replication.ExistingObjectReplicationType {
+		return false
+	}
+	if di.isVersionPurge() {
+		return di.ReplicationState.PurgeTargets[arn] == replication.VersionPurgeComplete
+	}
+	return di.ReplicationState.Targets[arn] == replication.Completed
 }
 
 func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationInfo, tgt *TargetClient) (rinfo replicatedTargetInfo) {
@@ -613,16 +720,16 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 		if isPurge {
 			completed = rinfo.VersionPurgeStatus == replication.VersionPurgeComplete
 		}
-		if completed && tgt.ResetID != "" && dobj.OpType == replication.ExistingObjectReplicationType {
+		if completed && tgt.ResetID != "" && dobj.OpType == replication.ExistingObjectReplicationType &&
+			(dobj.ResetID == "" || dobj.ResetID == tgt.ResetID) {
 			rinfo.ResyncTimestamp = fmt.Sprintf("%s;%s", UTCNow().Format(http.TimeFormat), tgt.ResetID)
 		}
 	}()
 
-	if !isPurge && rinfo.PrevReplicationStatus == replication.Completed && dobj.OpType != replication.ExistingObjectReplicationType {
-		rinfo.ReplicationStatus = rinfo.PrevReplicationStatus
-		return rinfo
-	}
-	if isPurge && rinfo.VersionPurgeStatus == replication.VersionPurgeComplete {
+	if dobj.hasDeleteReceipt(tgt.ARN) {
+		if !isPurge {
+			rinfo.ReplicationStatus = rinfo.PrevReplicationStatus
+		}
 		return rinfo
 	}
 	if globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
@@ -662,7 +769,7 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 			// destination has some quorum issues, perform removeObject() anyways
 			// to complete the operation.
 		default:
-			if err != nil && minio.IsNetworkOrHostDown(err, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
+			if isReplicationTransportError(err) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 				globalBucketTargetSys.markOffline(tgt.EndpointURL())
 			}
 			// mark delete marker replication as failed if target cluster not ready to receive
@@ -691,7 +798,7 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 			rinfo.ReplicationStatus = replication.Failed
 		}
 		replLogIf(ctx, fmt.Errorf("unable to replicate delete marker to %s: %s/%s(%s): %w", tgt.EndpointURL(), tgt.Bucket, dobj.ObjectName, versionID, rmErr))
-		if rmErr != nil && minio.IsNetworkOrHostDown(rmErr, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
+		if isReplicationTransportError(rmErr) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 			globalBucketTargetSys.markOffline(tgt.EndpointURL())
 		}
 	} else {
@@ -704,6 +811,13 @@ func replicateDeleteToTarget(ctx context.Context, dobj DeletedObjectReplicationI
 	return rinfo
 }
 
+// isSnowballExtractMetadata matches the upload directive in both forms accepted
+// by the SDK, which adds X-Amz-Meta- to bare metadata keys. Omit it from replica
+// writes and comparisons so a replica stays in sync without this directive.
+func isSnowballExtractMetadata(key string) bool {
+	return equals(key, xhttp.AmzSnowballExtract, strings.TrimPrefix(xhttp.AmzSnowballExtract, "X-Amz-Meta-"))
+}
+
 func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 	meta := make(map[string]string, len(oi.UserDefined))
 	for k, v := range oi.UserDefined {
@@ -711,7 +825,7 @@ func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 			continue
 		}
 
-		if equals(k, xhttp.AmzBucketReplicationStatus) {
+		if equals(k, xhttp.AmzBucketReplicationStatus, xhttp.AmzObjectTagging) || isSnowballExtractMetadata(k) {
 			continue
 		}
 
@@ -730,7 +844,10 @@ func getCopyObjMetadata(oi ObjectInfo, sc string) map[string]string {
 		meta[xhttp.ContentType] = oi.ContentType
 	}
 
-	meta[xhttp.AmzObjectTagging] = oi.UserTags
+	// Keep the original encoding for valid tags, including an explicit removal.
+	if _, err := tags.ParseObjectTags(oi.UserTags); err == nil {
+		meta[xhttp.AmzObjectTagging] = oi.UserTags
+	}
 	meta[xhttp.AmzTagDirective] = "REPLACE"
 
 	if sc == "" {
@@ -811,6 +928,19 @@ func extractReplicationOrderingTimestamps(objInfo ObjectInfo) (tagTS, retTS, lho
 	return tagTS, retTS, lholdTS, nil
 }
 
+// replicationTagMap treats unreadable stored tags as absent for both the
+// comparison with the target and the full object upload.
+func replicationTagMap(raw string) map[string]string {
+	if raw == "" {
+		return nil
+	}
+	t, err := tags.ParseObjectTags(raw)
+	if err != nil {
+		return nil
+	}
+	return t.ToMap()
+}
+
 func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (putOpts minio.PutObjectOptions, isMP bool, err error) {
 	meta := make(map[string]string)
 	isSSEC := crypto.SSEC.IsEncrypted(objInfo.UserDefined)
@@ -831,7 +961,7 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 			if stringsHasPrefixFold(k, ReservedMetadataPrefixLower) {
 				continue
 			}
-			if isStandardHeader(k) {
+			if isStandardHeader(k) || isSnowballExtractMetadata(k) {
 				continue
 			}
 		}
@@ -864,6 +994,7 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 	}
 	putOpts = minio.PutObjectOptions{
 		UserMetadata:    meta,
+		UserTags:        replicationTagMap(objInfo.UserTags),
 		ContentType:     objInfo.ContentType,
 		ContentEncoding: objInfo.ContentEncoding,
 		Expires:         objInfo.Expires,
@@ -875,12 +1006,6 @@ func putReplicationOpts(ctx context.Context, sc string, objInfo ObjectInfo) (put
 			SourceETag:         objInfo.ETag,
 			ReplicationRequest: true, // always set this to distinguish between `mc mirror` replication and serverside
 		},
-	}
-	if objInfo.UserTags != "" {
-		tag, _ := tags.ParseObjectTags(objInfo.UserTags)
-		if tag != nil {
-			putOpts.UserTags = tag.ToMap()
-		}
 	}
 	putOpts.Internal.TaggingTimestamp, putOpts.Internal.RetentionTimestamp, putOpts.Internal.LegalholdTimestamp, err = extractReplicationOrderingTimestamps(objInfo)
 	if err != nil {
@@ -995,10 +1120,8 @@ func getReplicationAction(oi1 ObjectInfo, oi2 minio.ObjectInfo, opType replicati
 		}
 	}
 
-	t, _ := tags.ParseObjectTags(oi1.UserTags)
-	oi2Map := make(map[string]string)
-	maps.Copy(oi2Map, oi2.UserTags)
-	if (oi2.UserTagCount > 0 && !reflect.DeepEqual(oi2Map, t.ToMap())) || (oi2.UserTagCount != len(t.ToMap())) {
+	sourceTags := replicationTagMap(oi1.UserTags)
+	if oi2.UserTagCount != len(sourceTags) || (oi2.UserTagCount > 0 && !maps.Equal(sourceTags, oi2.UserTags)) {
 		return replicateMetadata
 	}
 	// HEAD does not report the tag revision. Equal values can hide a newer
@@ -1033,7 +1156,7 @@ func getReplicationAction(oi1 ObjectInfo, oi2 minio.ObjectInfo, opType replicati
 	// compare metadata on both maps to see if meta is identical
 	compareMeta1 := make(map[string]string)
 	for k, v := range oi1.UserDefined {
-		if emptyLockValue(k, v) {
+		if emptyLockValue(k, v) || isSnowballExtractMetadata(k) {
 			continue
 		}
 		var found bool
@@ -1052,7 +1175,7 @@ func getReplicationAction(oi1 ObjectInfo, oi2 minio.ObjectInfo, opType replicati
 	compareMeta2 := make(map[string]string)
 	for k, v := range oi2.Metadata {
 		val := strings.Join(v, ",")
-		if emptyLockValue(k, val) {
+		if emptyLockValue(k, val) || isSnowballExtractMetadata(k) {
 			continue
 		}
 		var found bool
@@ -1329,7 +1452,7 @@ func uploadReplicaObject(ctx context.Context, c *minio.Core, tgt *TargetClient, 
 			replLogIf(ctx, fmt.Errorf("unable to replicate for object %s/%s(%s) to target %s: %w",
 				bucket, objInfo.Name, objInfo.VersionID, tgt.EndpointURL(), rinfo.Err))
 		}
-		if minio.IsNetworkOrHostDown(rinfo.Err, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
+		if isReplicationTransportError(rinfo.Err) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 			globalBucketTargetSys.markOffline(tgt.EndpointURL())
 		}
 	}
@@ -1551,7 +1674,7 @@ func (ri ReplicateObjectInfo) replicateAll(ctx context.Context, objectAPI Object
 			goto applyAction
 		}
 		// if target returns error other than NoSuchKey, defer replication attempt
-		if minio.IsNetworkOrHostDown(cerr, true) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
+		if isReplicationTransportError(cerr) && !globalBucketTargetSys.isOffline(tgt.EndpointURL()) {
 			globalBucketTargetSys.markOffline(tgt.EndpointURL())
 		}
 
@@ -1792,7 +1915,8 @@ func deleteMarkerCreationState(ctx context.Context, objectAPI ObjectLayer, dobj 
 	case err != nil && !isErrMethodNotAllowed(err):
 		return creationUnverified
 	}
-	if !oi.DeleteMarker || oi.VersionID != dobj.DeleteMarkerVersionID {
+	if !oi.DeleteMarker || oi.VersionID != dobj.DeleteMarkerVersionID ||
+		!dobj.DeleteMarkerMTime.IsZero() && !oi.ModTime.Equal(dobj.DeleteMarkerMTime.Time) {
 		return creationStale
 	}
 	if !oi.VersionPurgeStatus.Empty() || oi.VersionPurgeStatusInternal != "" {
@@ -2284,13 +2408,20 @@ func (p *ReplicationPool) queueReplicaTask(ri ReplicateObjectInfo) {
 	}
 }
 
+// Use the selected existing-object rule for this target. Its decision
+// can differ from the rule used by an ordinary heal.
+func (di DeletedObjectReplicationInfo) forResync(arn, resetID string) DeletedObjectReplicationInfo {
+	di.OpType, di.TargetArn, di.ResetID = replication.ExistingObjectReplicationType, arn, resetID
+	var selected ReplicateDecision
+	selected.Set(newReplicateTargetDecision(arn, true, false))
+	di.ReplicationState.ReplicateDecisionStr = selected.String()
+	return di
+}
+
 func queueReplicateDeletesWrapper(doi DeletedObjectReplicationInfo, existingObjectResync ResyncDecision) {
 	for k, v := range existingObjectResync.targets {
 		if v.Replicate {
-			doi.ResetID = v.ResetID
-			doi.TargetArn = k
-
-			globalReplicationPool.Get().queueReplicaDeleteTask(doi)
+			globalReplicationPool.Get().queueReplicaDeleteTask(doi.forResync(k, v.ResetID))
 		}
 	}
 }
@@ -2353,16 +2484,11 @@ type proxyResult struct {
 	Err   error
 }
 
-// get Reader from replication target if active-active replication is in place and
-// this node returns a 404
-func proxyGetToReplicationTarget(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (gr *GetObjectReader, proxy proxyResult, err error) {
-	tgt, oi, proxy := proxyHeadToRepTarget(ctx, bucket, object, rs, opts, proxyTargets)
-	if !proxy.Proxy {
-		return nil, proxy, nil
-	}
+// proxyGetToReplicationTarget fetches the selected bytes from the peer that supplied oi.
+func proxyGetToReplicationTarget(ctx context.Context, tgt *TargetClient, oi ObjectInfo, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
 	fn, _, _, err := NewGetObjectReader(nil, oi, opts, h)
 	if err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	gopts := minio.GetObjectOptions{
 		VersionID:            opts.VersionID,
@@ -2372,38 +2498,42 @@ func proxyGetToReplicationTarget(ctx context.Context, bucket, object string, rs 
 		},
 		PartNumber: opts.PartNumber,
 	}
-	// get correct offsets for encrypted object
+	// Check the range against the full object size before asking the peer
+	// for the selected bytes. The peer applies the range to the body.
 	if rs != nil {
+		if _, err := rs.GetLength(oi.Size); err != nil {
+			return nil, err
+		}
 		h, err := rs.ToHeader()
 		if err != nil {
-			return nil, proxy, err
+			return nil, err
 		}
 		gopts.Set(xhttp.Range, h)
 	}
 	// Make sure to match ETag when proxying.
 	if err = gopts.SetMatchETag(oi.ETag); err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	c := minio.Core{Client: tgt.Client}
-	obj, _, h, err := c.GetObject(ctx, tgt.Bucket, object, gopts)
+	obj, _, h, err := c.GetObject(ctx, tgt.Bucket, oi.Name, gopts)
 	if err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	closeReader := func() { obj.Close() }
 	reader, err := fn(obj, h, closeReader)
 	if err != nil {
-		return nil, proxy, err
+		return nil, err
 	}
 	reader.ObjInfo = oi.Clone()
 	if rs != nil {
 		contentSize, err := parseSizeFromContentRange(h)
 		if err != nil {
-			return nil, proxy, err
+			return nil, err
 		}
 		reader.ObjInfo.Size = contentSize
 	}
 
-	return reader, proxyResult{Proxy: true}, nil
+	return reader, nil
 }
 
 func getProxyTargets(ctx context.Context, bucket, object string, opts ObjectOptions) (tgts *madmin.BucketTargets) {
@@ -2430,7 +2560,9 @@ func getProxyTargets(ctx context.Context, bucket, object string, opts ObjectOpti
 	return tgts
 }
 
-func proxyHeadToRepTarget(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (tgt *TargetClient, oi ObjectInfo, proxy proxyResult) {
+// proxyHeadToRepTarget reports Proxy when it found metadata. In that case
+// the caller must authorize oi.UserTags before reporting any part error.
+func proxyHeadToRepTarget(ctx context.Context, bucket, object string, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (tgt *TargetClient, oi ObjectInfo, proxy proxyResult) {
 	// this option is set when active-active replication is in place between site A -> B,
 	// and site B does not have the object yet.
 	if opts.ProxyRequest || (opts.ProxyHeaderSet && !opts.ProxyRequest) { // true only when site B sets MinIOSourceProxyRequest header
@@ -2456,21 +2588,19 @@ func proxyHeadToRepTarget(ctx context.Context, bucket, object string, rs *HTTPRa
 			PartNumber: opts.PartNumber,
 		}
 		gopts.Set(xhttp.AmzTagDirective, accessDirective)
-		if rs != nil {
-			h, err := rs.ToHeader()
-			if err != nil {
-				replLogIf(ctx, fmt.Errorf("invalid range header for %s/%s(%s) - %w", bucket, object, opts.VersionID, err))
-				continue
-			}
-			gopts.Set(xhttp.Range, h)
-		}
 
+		// Leave byte ranges to the caller so the stat returns the full size
+		// and tags. If the peer rejects a part, fetch the same object's tags
+		// before the caller decides whether to return the part error.
 		objInfo, err := tgt.StatObject(ctx, t.TargetBucket, object, gopts)
+		var partErr error
+		if err != nil && gopts.PartNumber > 0 && minio.ToErrorResponse(err).StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			partErr = err
+			gopts.PartNumber = 0
+			objInfo, err = tgt.StatObject(ctx, t.TargetBucket, object, gopts)
+		}
 		if err != nil {
 			perr = err
-			if isErrInvalidRange(ErrorRespToObjectError(err, bucket, object)) {
-				return nil, oi, proxyResult{Err: err}
-			}
 			continue
 		}
 
@@ -2505,17 +2635,10 @@ func proxyHeadToRepTarget(ctx context.Context, bucket, object string, rs *HTTPRa
 		if ok {
 			oi.ContentEncoding = ce
 		}
-		return tgt, oi, proxyResult{Proxy: true}
+		return tgt, oi, proxyResult{Proxy: true, Err: partErr}
 	}
 	proxy.Err = perr
 	return nil, oi, proxy
-}
-
-// get object info from replication target if active-active replication is in place and
-// this node returns a 404
-func proxyHeadToReplicationTarget(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, opts ObjectOptions, proxyTargets *madmin.BucketTargets) (oi ObjectInfo, proxy proxyResult) {
-	_, oi, proxy = proxyHeadToRepTarget(ctx, bucket, object, rs, opts, proxyTargets)
-	return oi, proxy
 }
 
 func scheduleReplication(ctx context.Context, oi ObjectInfo, o ObjectLayer, dsc ReplicateDecision, opType replication.Type) {
@@ -2706,36 +2829,22 @@ func (c replicationConfig) Empty() bool {
 	return c.Config == nil
 }
 
-func (c replicationConfig) Replicate(opts replication.ObjectOpts) bool {
-	return c.Config.Replicate(opts)
-}
-
 // Resync returns true if replication reset is requested
-func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, dsc ReplicateDecision, tgtStatuses map[string]replication.StatusType) (r ResyncDecision) {
-	if c.Empty() {
+func (c replicationConfig) Resync(ctx context.Context, oi ObjectInfo, tgtStatuses map[string]replication.StatusType) (r ResyncDecision) {
+	if c.Empty() || c.remotes == nil {
 		return r
 	}
 
 	// Now overlay existing object replication choices for target
 	if oi.DeleteMarker {
-		opts := replication.ObjectOpts{
-			Name:           oi.Name,
-			DeleteMarker:   oi.DeleteMarker,
-			VersionID:      oi.VersionID,
-			OpType:         replication.DeleteReplicationType,
-			ExistingObject: true,
-		}
-
-		tgtArns := c.Config.FilterTargetArns(opts)
-		// indicates no matching target with Existing object replication enabled.
-		if len(tgtArns) == 0 {
+		// Marker resync selects its own targets, so it must check versioning
+		// independently of the ordinary heal decision.
+		if !globalBucketVersioningSys.PrefixEnabled(oi.Bucket, oi.Name) {
 			return r
 		}
-		for _, t := range tgtArns {
-			opts.TargetArn = t
-			// Update replication decision for target based on existing object replciation rule.
-			dsc.Set(newReplicateTargetDecision(t, c.Replicate(opts), false))
-		}
+		dsc := deleteReplicationRules(c.Config, replication.ObjectOpts{
+			Name: oi.Name, VersionID: deleteRuleVersion(oi), UserTags: oi.UserTags, ExistingObject: true,
+		}, tgtStatuses)
 		return c.resync(oi, dsc, tgtStatuses)
 	}
 
@@ -3073,7 +3182,7 @@ func resyncResultFor(rinfos replicatedInfos, arn string, roi ReplicateObjectInfo
 		if t.Arn != arn {
 			continue
 		}
-		if resyncTargetSucceeded(t, roi) {
+		if rinfos.deleteCommitErr == nil && resyncTargetSucceeded(t, roi) {
 			sz := t.Size
 			if sz == 0 {
 				sz = roi.Size
@@ -3236,10 +3345,9 @@ func (s *replicationResyncer) resyncBucket(ctx context.Context, objectAPI Object
 							DeleteMarker:          roi.DeleteMarker,
 						},
 						Bucket:    roi.Bucket,
-						OpType:    replication.ExistingObjectReplicationType,
 						EventType: ReplicateExistingDelete,
 					}
-					rinfos = replicateDelete(ctx, doi, objectAPI)
+					rinfos = replicateDelete(ctx, doi.forResync(opts.arn, tgt.ResetID), objectAPI)
 				} else {
 					roi.OpType = replication.ExistingObjectReplicationType
 					roi.EventType = ReplicateExisting
@@ -3257,6 +3365,9 @@ func (s *replicationResyncer) resyncBucket(ctx context.Context, objectAPI Object
 						traceSize, traceErr = rinfos.Targets[i].Size, rinfos.Targets[i].Err
 						break
 					}
+				}
+				if traceErr == nil {
+					traceErr = rinfos.deleteCommitErr
 				}
 				traceFn(traceSize, traceErr)
 				if !s.sendResyncResult(ctx, results.ch, st) {
@@ -3660,7 +3771,8 @@ func queueReplicationHeal(ctx context.Context, bucket string, oi ObjectInfo, rcf
 	}
 	roi = getHealReplicateObjectInfo(oi, rcfg)
 	roi.RetryCount = uint32(retryCount)
-	if !roi.Dsc.ReplicateAny() {
+	resyncMarker := oi.DeleteMarker && len(roi.Dsc.targetsMap) > 0 && roi.ExistingObjResync.mustResync()
+	if !roi.Dsc.ReplicateAny() && !resyncMarker {
 		return roi
 	}
 	// early return if replication already done, otherwise we need to determine if this
@@ -3969,8 +4081,11 @@ func (p *ReplicationPool) queueMRFHeal() error {
 		for vID, e := range mrfRec.Entries {
 			ctx, cancel := context.WithTimeout(p.ctx, time.Second) // Do not waste more than a second on this.
 
+			// Request versioned metadata for explicit lookups so the null
+			// version keeps its ID. An empty ID would select the latest version.
 			oi, err := p.objLayer.GetObjectInfo(ctx, e.Bucket, e.Object, ObjectOptions{
 				VersionID: vID,
+				Versioned: vID != "",
 			})
 			cancel()
 			// A versioned marker lookup returns its metadata with a 405. Only

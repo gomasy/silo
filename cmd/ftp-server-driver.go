@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/http"
 	"os"
@@ -35,7 +36,8 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio/internal/auth"
-	xioutil "github.com/minio/minio/internal/ioutil"
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
+	"github.com/minio/minio/internal/handlers"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	ftp "goftp.io/server/v2"
 )
@@ -112,6 +114,10 @@ func ftpTrace(s *ftp.Context, startTime time.Time, source, objPath string, err e
 	if err != nil {
 		errStr = err.Error()
 	}
+	param := s.Param
+	if strings.EqualFold(s.Cmd, "PASS") {
+		param = "*REDACTED*"
+	}
 	return madmin.TraceInfo{
 		TraceType: madmin.TraceFTP,
 		Time:      startTime,
@@ -124,7 +130,7 @@ func ftpTrace(s *ftp.Context, startTime time.Time, source, objPath string, err e
 		Custom: map[string]string{
 			"user":   s.Sess.LoginUser(),
 			"cmd":    s.Cmd,
-			"param":  s.Param,
+			"param":  param,
 			"login":  fmt.Sprintf("%t", s.Sess.IsLogin()),
 			"source": source,
 		},
@@ -260,129 +266,193 @@ func (driver *ftpDriver) ListDir(ctx *ftp.Context, objPath string, callback func
 	return nil
 }
 
+// ftpDirectory supplies the LDAP operations used by FTP and SFTP.
+type ftpDirectory interface {
+	Enabled() bool
+	Bind(username, password string) (*idldap.User, []string, error)
+	LookupUserDN(username string) (*idldap.User, []string, error)
+	GetExpiryDuration(string) (time.Duration, error)
+}
+
+var errLDAPLoginThrottled = errors.New("LDAP login throttled, please retry later")
+
+// ftpLoginDirectory shares the STS password login limit with FTP and SFTP.
+// Only a password bind needs the connection's peer address.
+type ftpLoginDirectory struct {
+	ftpDirectory
+	remoteAddr func() net.Addr
+}
+
+func (d ftpLoginDirectory) Bind(username, password string) (*idldap.User, []string, error) {
+	var sourceIP string
+	if addr := d.remoteAddr(); addr != nil {
+		sourceIP = handlers.CanonicalSourceIP(addr.String())
+	}
+	reservation := globalSTSLDAPLoginRateLimiter.Reserve(sourceIP)
+	if reservation == nil {
+		return nil, nil, errLDAPLoginThrottled
+	}
+	defer reservation.Cancel()
+
+	user, groups, err := d.ftpDirectory.Bind(username, password)
+	if idldap.IsAuthError(err) {
+		reservation.Commit()
+	}
+	return user, groups, err
+}
+
+const ftpSessionLogin = "silo.ftpLogin"
+
+// An access key and an LDAP username can have the same spelling. Keep the
+// authenticated identity with the session, without caching its credentials.
+type ftpLogin struct {
+	username string
+	ldapDN   string // empty for access keys
+}
+
 func (driver *ftpDriver) CheckPasswd(c *ftp.Context, username, password string) (ok bool, err error) {
 	stopFn := globalFtpMetrics.log(c, username)
 	defer stopFn(0, err)
 
-	if globalIAMSys.LDAPConfig.Enabled() {
-		sa, _, err := globalIAMSys.getServiceAccount(context.Background(), username)
-		if err != nil && !errors.Is(err, errNoSuchServiceAccount) {
-			return false, err
-		}
-		if errors.Is(err, errNoSuchServiceAccount) {
-			lookupRes, groupDistNames, err := globalIAMSys.LDAPConfig.Bind(username, password)
-			if err != nil {
-				return false, err
-			}
-			ldapPolicies, _ := globalIAMSys.PolicyDBGet(lookupRes.NormDN, groupDistNames...)
-			return len(ldapPolicies) > 0, nil
-		}
-		return subtle.ConstantTimeCompare([]byte(sa.Credentials.SecretKey), []byte(password)) == 1, nil
+	directory := ftpLoginDirectory{&globalIAMSys.LDAPConfig, c.Sess.RemoteAddr}
+	return checkFTPPasswd(c.Sess, username, password, directory)
+}
+
+func checkFTPPasswd(sess *ftp.Session, username, password string, directory ftpLoginDirectory) (bool, error) {
+	// goftp only replaces LoginUser after a successful password check.
+	accept := func(ldapDN string) (bool, error) {
+		sess.Data[ftpSessionLogin] = ftpLogin{username: username, ldapDN: ldapDN}
+		return true, nil
 	}
 
-	ui, ok := globalIAMSys.GetUser(context.Background(), username)
-	if !ok {
+	if !directory.Enabled() {
+		ui, ok := globalIAMSys.GetUser(context.Background(), username)
+		if !ok || subtle.ConstantTimeCompare([]byte(ui.Credentials.SecretKey), []byte(password)) != 1 {
+			return false, nil
+		}
+		return accept("")
+	}
+
+	sa, _, saErr := globalIAMSys.getServiceAccount(context.Background(), username)
+	if saErr != nil && !errors.Is(saErr, errNoSuchServiceAccount) {
+		return false, saErr
+	}
+	if saErr == nil && subtle.ConstantTimeCompare([]byte(sa.Credentials.SecretKey), []byte(password)) == 1 {
+		return accept("")
+	}
+
+	user, groups, err := directory.Bind(username, password)
+	if err != nil {
+		if saErr == nil {
+			// Preserve the FTP password rejection for an existing access key.
+			return false, nil
+		}
+		return false, err
+	}
+	if user == nil || user.NormDN == "" {
 		return false, nil
 	}
-	return subtle.ConstantTimeCompare([]byte(ui.Credentials.SecretKey), []byte(password)) == 1, nil
+	policies, _ := globalIAMSys.PolicyDBGet(user.NormDN, groups...)
+	if len(policies) == 0 {
+		return false, nil
+	}
+	return accept(user.NormDN)
+}
+
+func (login ftpLogin) credentials(directory ftpDirectory) (*credentials.Credentials, error) {
+	if login.ldapDN == "" {
+		ui, ok := globalIAMSys.GetUser(context.Background(), login.username)
+		if !ok {
+			return nil, errNoSuchUser
+		}
+		if ui.Credentials.IsTemp() {
+			return nil, errAuthentication
+		}
+		return credentials.NewStaticV4(ui.Credentials.AccessKey, ui.Credentials.SecretKey, ""), nil
+	}
+
+	if !directory.Enabled() {
+		return nil, errAuthentication
+	}
+	lookupResult, targetGroups, err := directory.LookupUserDN(login.username)
+	if err != nil {
+		return nil, err
+	}
+	if lookupResult == nil || lookupResult.NormDN != login.ldapDN {
+		return nil, errAuthentication
+	}
+	ldapPolicies, _ := globalIAMSys.PolicyDBGet(lookupResult.NormDN, targetGroups...)
+	if len(ldapPolicies) == 0 {
+		return nil, errAuthentication
+	}
+	expiryDur, err := directory.GetExpiryDuration("")
+	if err != nil {
+		return nil, err
+	}
+	claims := make(map[string]any)
+	claims[expClaim] = UTCNow().Add(expiryDur).Unix()
+
+	claims[ldapUser] = lookupResult.NormDN
+	claims[ldapActualUser] = lookupResult.ActualDN
+	claims[ldapUserN] = lookupResult.Username
+
+	// Add LDAP attributes that were looked up into the claims.
+	for attribKey, attribValue := range lookupResult.Attributes {
+		claims[ldapAttribPrefix+attribKey] = attribValue
+	}
+
+	cred, err := auth.GetNewCredentialsWithMetadata(claims, globalActiveCred.SecretKey)
+	if err != nil {
+		return nil, err
+	}
+
+	// Set the parent of the temporary access key, this is useful
+	// in obtaining service accounts by this cred.
+	cred.ParentUser = lookupResult.NormDN
+
+	// Set this value to LDAP groups, LDAP user can be part
+	// of large number of groups
+	cred.Groups = targetGroups
+
+	// Set the newly generated credentials, policyName is empty on purpose
+	// LDAP policies are applied automatically using their ldapUser, ldapGroups
+	// mapping.
+	updatedAt, err := globalIAMSys.SetTempUser(context.Background(), cred.AccessKey, cred, "")
+	if err != nil {
+		return nil, err
+	}
+
+	// Call hook for site replication.
+	replLogIf(context.Background(), globalSiteReplicationSys.IAMChangeHook(context.Background(), madmin.SRIAMItem{
+		Type: madmin.SRIAMItemSTSAcc,
+		STSCredential: &madmin.SRSTSCredential{
+			AccessKey:    cred.AccessKey,
+			SecretKey:    cred.SecretKey,
+			SessionToken: cred.SessionToken,
+			ParentUser:   cred.ParentUser,
+		},
+		UpdatedAt: updatedAt,
+	}))
+
+	return credentials.NewStaticV4(cred.AccessKey, cred.SecretKey, cred.SessionToken), nil
 }
 
 func (driver *ftpDriver) getMinIOClient(ctx *ftp.Context) (*minio.Client, error) {
+	login, ok := ctx.Sess.Data[ftpSessionLogin].(ftpLogin)
+	if !ok || login.username != ctx.Sess.LoginUser() {
+		return nil, errAuthentication
+	}
+	creds, err := login.credentials(&globalIAMSys.LDAPConfig)
+	if err != nil {
+		return nil, err
+	}
 	tr := http.RoundTripper(globalRemoteFTPClientTransport)
 	if host, _, err := net.SplitHostPort(ctx.Sess.RemoteAddr().String()); err == nil {
 		tr = forwardForTransport{tr: tr, fwd: host}
 	}
-	ui, ok := globalIAMSys.GetUser(context.Background(), ctx.Sess.LoginUser())
-	if !ok && !globalIAMSys.LDAPConfig.Enabled() {
-		return nil, errNoSuchUser
-	}
-	if !ok && globalIAMSys.LDAPConfig.Enabled() {
-		sa, _, err := globalIAMSys.getServiceAccount(context.Background(), ctx.Sess.LoginUser())
-		if err != nil && !errors.Is(err, errNoSuchServiceAccount) {
-			return nil, err
-		}
-
-		var mcreds *credentials.Credentials
-		if errors.Is(err, errNoSuchServiceAccount) {
-			lookupResult, targetGroups, err := globalIAMSys.LDAPConfig.LookupUserDN(ctx.Sess.LoginUser())
-			if err != nil {
-				return nil, err
-			}
-			ldapPolicies, _ := globalIAMSys.PolicyDBGet(lookupResult.NormDN, targetGroups...)
-			if len(ldapPolicies) == 0 {
-				return nil, errAuthentication
-			}
-			expiryDur, err := globalIAMSys.LDAPConfig.GetExpiryDuration("")
-			if err != nil {
-				return nil, err
-			}
-			claims := make(map[string]any)
-			claims[expClaim] = UTCNow().Add(expiryDur).Unix()
-
-			claims[ldapUser] = lookupResult.NormDN
-			claims[ldapActualUser] = lookupResult.ActualDN
-			claims[ldapUserN] = ctx.Sess.LoginUser()
-
-			// Add LDAP attributes that were looked up into the claims.
-			for attribKey, attribValue := range lookupResult.Attributes {
-				claims[ldapAttribPrefix+attribKey] = attribValue
-			}
-
-			cred, err := auth.GetNewCredentialsWithMetadata(claims, globalActiveCred.SecretKey)
-			if err != nil {
-				return nil, err
-			}
-
-			// Set the parent of the temporary access key, this is useful
-			// in obtaining service accounts by this cred.
-			cred.ParentUser = lookupResult.NormDN
-
-			// Set this value to LDAP groups, LDAP user can be part
-			// of large number of groups
-			cred.Groups = targetGroups
-
-			// Set the newly generated credentials, policyName is empty on purpose
-			// LDAP policies are applied automatically using their ldapUser, ldapGroups
-			// mapping.
-			updatedAt, err := globalIAMSys.SetTempUser(context.Background(), cred.AccessKey, cred, "")
-			if err != nil {
-				return nil, err
-			}
-
-			// Call hook for site replication.
-			replLogIf(context.Background(), globalSiteReplicationSys.IAMChangeHook(context.Background(), madmin.SRIAMItem{
-				Type: madmin.SRIAMItemSTSAcc,
-				STSCredential: &madmin.SRSTSCredential{
-					AccessKey:    cred.AccessKey,
-					SecretKey:    cred.SecretKey,
-					SessionToken: cred.SessionToken,
-					ParentUser:   cred.ParentUser,
-				},
-				UpdatedAt: updatedAt,
-			}))
-
-			mcreds = credentials.NewStaticV4(cred.AccessKey, cred.SecretKey, cred.SessionToken)
-		} else {
-			mcreds = credentials.NewStaticV4(sa.Credentials.AccessKey, sa.Credentials.SecretKey, "")
-		}
-
-		return minio.New(driver.endpoint, &minio.Options{
-			Creds:           mcreds,
-			Secure:          globalIsTLS,
-			Transport:       tr,
-			TrailingHeaders: true,
-		})
-	}
-
-	// ok == true - at this point
-
-	if ui.Credentials.IsTemp() {
-		// Temporary credentials are not allowed.
-		return nil, errAuthentication
-	}
 
 	return minio.New(driver.endpoint, &minio.Options{
-		Creds:           credentials.NewStaticV4(ui.Credentials.AccessKey, ui.Credentials.SecretKey, ""),
+		Creds:           creds,
 		Secure:          globalIsTLS,
 		Transport:       tr,
 		TrailingHeaders: true,
@@ -404,39 +474,54 @@ func (driver *ftpDriver) DeleteDir(ctx *ftp.Context, objPath string) (err error)
 		return err
 	}
 
-	cctx, cancel := context.WithCancel(context.Background())
+	return removeFTPDirectory(clnt, bucket, prefix)
+}
+
+func removeFTPDirectory(clnt *minio.Client, bucket, prefix string) error {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	if prefix == "" {
-		// if all objects are not deleted yet this call may fail.
-		return clnt.RemoveBucket(cctx, bucket)
+		return clnt.RemoveBucket(ctx, bucket)
 	}
 
-	objectsCh := make(chan minio.ObjectInfo)
+	opts := minio.ListObjectsOptions{Prefix: prefix, Recursive: true}
+	objects := ftpObjectsToRemove(ctx, clnt.ListObjectsIter(ctx, bucket, opts))
+	results := clnt.RemoveObjects(context.Background(), bucket, objects, minio.RemoveObjectsOptions{})
+	return drainFTPRemoveErrors(results, cancel)
+}
 
-	// Send object names that are needed to be removed to objectsCh
+// Iterate in the forwarding goroutine so cancellation can stop both the
+// listing and a pending send without leaving a separate list channel to drain.
+func ftpObjectsToRemove(ctx context.Context, listing iter.Seq[minio.ObjectInfo]) <-chan minio.ObjectInfo {
+	objects := make(chan minio.ObjectInfo)
 	go func() {
-		defer xioutil.SafeClose(objectsCh)
-		opts := minio.ListObjectsOptions{
-			Prefix:    prefix,
-			Recursive: true,
-		}
-		for object := range clnt.ListObjects(cctx, bucket, opts) {
-			if object.Err != nil {
+		defer close(objects)
+		for object := range listing {
+			if object.Err != nil || ctx.Err() != nil {
 				return
 			}
-			objectsCh <- object
+			select {
+			case objects <- object:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
+	return objects
+}
 
-	// Call RemoveObjects API
-	for err := range clnt.RemoveObjects(context.Background(), bucket, objectsCh, minio.RemoveObjectsOptions{}) {
-		if err.Err != nil {
-			return err.Err
+// Stop listing on the first failure, but drain the results so RemoveObjects
+// can finish reporting errors for the batch already in progress.
+func drainFTPRemoveErrors(results <-chan minio.RemoveObjectError, cancelList context.CancelFunc) error {
+	var firstErr error
+	for result := range results {
+		if result.Err != nil && firstErr == nil {
+			firstErr = result.Err
+			cancelList()
 		}
 	}
-
-	return nil
+	return firstErr
 }
 
 // DeleteFile implements ftpDriver

@@ -19,18 +19,24 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/logger"
 )
 
 func TestWalkDirForwardTo(t *testing.T) {
@@ -131,10 +137,14 @@ func TestWalkDirLimit(t *testing.T) {
 	if err := s.MakeVol(t.Context(), bucket); err != nil {
 		t.Fatal(err)
 	}
+	// The directory object "k/" and a literal prefix share a disk directory.
+	// Their keys must be returned in logical order, even across page limits.
+	const literal = "k" + globalDirSuffixWithSlash
 	// In walk order. "p-q/" and "p/" are on the directory stack together.
 	keys := []string{
 		"d/1", "d/2", "d/3", "d/4", "e", "f", "g/h/1", "g/h/2", "g/i", "g/j/1",
-		"k/", "k/1", "p-q/1", "p-q/2", "p/1", "p/2", "z",
+		"k/", "k/1", "k0", literal + "1", literal + "sub" + globalDirSuffixWithSlash + "2",
+		"p-q/1", "p-q/2", "p/1", "p/2", "z",
 	}
 	for _, key := range keys {
 		fi := newFileInfo(key, 2, 2)
@@ -145,7 +155,7 @@ func TestWalkDirLimit(t *testing.T) {
 	}
 	// A drive that stops at its limit must return a prefix of the full walk:
 	// the merge across drives treats every name it skipped as missing there.
-	for _, marker := range []string{"", "d/2", "d/5", "g/h/2", "k/", "p-q/2", "p/2"} {
+	for _, marker := range []string{"", "d/2", "d/5", "g/h/2", "k/", "k0", literal + "1", literal + "sub/", "p-q/2", "p/2"} {
 		first, _ := slices.BinarySearch(keys, marker)
 		for limit := 0; limit <= len(keys)-first; limit++ {
 			var stream bytes.Buffer
@@ -291,7 +301,8 @@ func TestListObjectsForwardPagination(t *testing.T) {
 
 	t.Run("folder marker pages", func(t *testing.T) {
 		const root = "marker-pages/"
-		for _, k := range []string{"d/", "d/0", "d/1", "e/x", "e/y", "f", "g/a/b", "h", "i/", "j"} {
+		const literal = "d" + globalDirSuffixWithSlash
+		for _, k := range []string{"d/", "d/0", "d/1", literal + "x", "e/x", "e/y", "f", "g/a/b", "h", "i/", "j"} {
 			nullQuorumPut(t, z, bucket, root+k, nil, ObjectOptions{})
 		}
 		for _, tc := range []struct {
@@ -300,8 +311,10 @@ func TestListObjectsForwardPagination(t *testing.T) {
 		}{
 			{"d/", "", []string{"d/", "d/0", "d/1"}},
 			{"d/", "/", []string{"d/", "d/0", "d/1"}},
-			{"", "/", []string{"d/", "e/", "f", "g/", "h", "i/", "j"}},
-			{"d", "/", []string{"d/"}},
+			{"", "/", []string{"d/", literal, "e/", "f", "g/", "h", "i/", "j"}},
+			{"d", "/", []string{"d/", literal}},
+			{"d_", "/", []string{literal}},
+			{"d_", "", []string{literal + "x"}},
 		} {
 			for _, v := range []int{1, 2} {
 				for _, size := range []int{1, 2, 3} {
@@ -464,4 +477,344 @@ func TestListObjectVersionsForwardPagination(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestListStoredParentAndChild(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	ctx := t.Context()
+	data := bytes.Repeat([]byte("data"), 1<<18)
+	for _, key := range []string{"a", "a-", "a/x", "a0", "large"} {
+		nullQuorumPut(t, z, bucket, key, data, ObjectOptions{})
+	}
+	var keys []string
+	marker := ""
+	for range 6 {
+		page, err := z.ListObjectsV2(ctx, bucket, "", marker, "", 1, false, "")
+		if err != nil || len(page.Objects) != 1 {
+			t.Fatalf("page: %+v %v", page, err)
+		}
+		keys = append(keys, page.Objects[0].Name)
+		if !page.IsTruncated {
+			break
+		}
+		marker = page.NextContinuationToken
+	}
+	if !slices.Equal(keys, []string{"a", "a-", "a/x", "a0", "large"}) {
+		t.Fatalf("flat pages: %q", keys)
+	}
+	page, err := z.ListObjects(ctx, bucket, "", "", "/", 100)
+	if err != nil || !slices.Equal(page.Prefixes, []string{"a/"}) {
+		t.Fatalf("prefixes: %q %v", page.Prefixes, err)
+	}
+	page, err = z.ListObjects(ctx, bucket, "a/", "", "", 10)
+	if err != nil || len(page.Objects) != 1 || page.Objects[0].Name != "a/x" {
+		t.Fatalf("prefix a/: %+v %v", page, err)
+	}
+	_, err = z.DeleteObject(ctx, bucket, "a/x", ObjectOptions{Versioned: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err = z.ListObjects(ctx, bucket, "", "", "/", 100)
+	if err != nil || len(page.Prefixes) != 0 {
+		t.Fatalf("deleted child in current listing: %q %v", page.Prefixes, err)
+	}
+	versions, err := z.ListObjectVersions(ctx, bucket, "", "", "", "/", 100)
+	if err != nil || !slices.Equal(versions.Prefixes, []string{"a/"}) {
+		t.Fatalf("version prefixes: %q %v", versions.Prefixes, err)
+	}
+}
+
+func TestHadoopListsStoredParent(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	for _, key := range []string{"report.json", "report.json/details"} {
+		nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{})
+	}
+	ctx := logger.SetReqInfo(t.Context(), &logger.ReqInfo{UserAgent: "Hadoop 3.3 scala/2.12"})
+	page, err := z.ListObjectsV2(ctx, bucket, "report.json/", "", "/", 2, false, "")
+	if err != nil || len(page.Objects) != 1 || page.Objects[0].Name != "report.json/details" {
+		t.Fatalf("directory probe: %+v %v", page, err)
+	}
+	// A deleted completion marker can itself have a surviving child.
+	for _, key := range []string{"out/_SUCCESS", "out/_SUCCESS/x"} {
+		nullQuorumPut(t, z, bucket, key, nil, ObjectOptions{Versioned: true})
+	}
+	if _, err := z.DeleteObject(ctx, bucket, "out/_SUCCESS", ObjectOptions{Versioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	page, err = z.ListObjectsV2(ctx, bucket, "out/", "", "/", 2, false, "")
+	if err != nil || !slices.Equal(page.Prefixes, []string{"out/_SUCCESS/"}) {
+		t.Fatalf("deleted marker hid child: %+v %v", page, err)
+	}
+}
+
+func TestStoredMetadataNameConflict(t *testing.T) {
+	z, bucket, router := nullQuorumBackend(t)
+	for _, pair := range [][2]string{{"p/xl.meta", "p"}, {"q", "q/xl.meta"}} {
+		nullQuorumPut(t, z, bucket, pair[0], []byte("existing"), ObjectOptions{})
+		rec := nullQuorumRequest(t, router, http.MethodPut, makeTestTargetURL("", bucket, pair[1], nil))
+		var apiErr APIErrorResponse
+		if err := xml.Unmarshal(rec.Body.Bytes(), &apiErr); err != nil || rec.Code != http.StatusBadRequest || apiErr.Code != "XMinioObjectExistsAsDirectory" {
+			t.Errorf("conflicting name %q: HTTP %d, body %s", pair[1], rec.Code, rec.Body)
+		}
+		kept := nullQuorumRequest(t, router, http.MethodGet, makeTestTargetURL("", bucket, pair[0], nil))
+		if kept.Code != http.StatusOK || kept.Body.String() != "existing" {
+			t.Fatalf("existing key %q: HTTP %d", pair[0], kept.Code)
+		}
+	}
+}
+
+func TestListInsideDataDirectory(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	const parent = "stored"
+	nullQuorumPut(t, z, bucket, parent, bytes.Repeat([]byte("data"), 1<<20), ObjectOptions{})
+	disk := z.serverPools[0].getHashedSet(parent).getDisks()[0]
+	fi, err := disk.ReadVersion(t.Context(), "", bucket, parent, "", ReadOptions{})
+	if err != nil || fi.DataDir == "" {
+		t.Fatalf("parent data directory: %q, %v", fi.DataDir, err)
+	}
+	page, err := z.ListObjects(t.Context(), bucket, parent+"/", "", "/", 10)
+	if err != nil || len(page.Prefixes) != 0 || len(page.Objects) != 0 {
+		t.Fatalf("part-only directory: %+v, %v", page, err)
+	}
+	child := pathJoin(parent, fi.DataDir)
+	nullQuorumPut(t, z, bucket, child, nil, ObjectOptions{})
+	page, err = z.ListObjects(t.Context(), bucket, "", "", "/", 10)
+	if err != nil || !slices.Equal(page.Prefixes, []string{parent + "/"}) {
+		t.Fatalf("shared directory: %+v, %v", page, err)
+	}
+	nullQuorumPut(t, z, bucket, child+"/details", nil, ObjectOptions{})
+	flat, err := z.ListObjects(t.Context(), bucket, parent+"/", "", "", 10)
+	if err != nil || len(flat.Objects) != 2 || flat.Objects[0].Name != child || flat.Objects[1].Name != child+"/details" {
+		t.Fatalf("mixed contents: %+v, %v", flat, err)
+	}
+}
+
+// A prefix need not contain its own xl.meta. Only descendants visible
+// to the requested kind of listing can establish a common prefix.
+func TestListNestedDeletedPrefixBelowStoredParent(t *testing.T) {
+	z, bucket, _ := nullQuorumBackend(t)
+	ctx := t.Context()
+	for _, key := range []string{"stored/sub/x", "stored"} {
+		nullQuorumPut(t, z, bucket, key, []byte(key), ObjectOptions{Versioned: true})
+	}
+	check := func(want ...string) {
+		t.Helper()
+		v1, err := z.ListObjects(ctx, bucket, "stored/", "", "/", 1)
+		if err != nil || !slices.Equal(v1.Prefixes, want) || len(v1.Objects) != 0 || v1.IsTruncated {
+			t.Errorf("current v1 prefixes %q, objects %d, truncated %t, err %v, want %q", v1.Prefixes, len(v1.Objects), v1.IsTruncated, err, want)
+		}
+		v2, err := z.ListObjectsV2(ctx, bucket, "stored/", "", "/", 1, false, "")
+		if err != nil || !slices.Equal(v2.Prefixes, want) || len(v2.Objects) != 0 || v2.IsTruncated {
+			t.Errorf("current v2 prefixes %q, objects %d, truncated %t, err %v, want %q", v2.Prefixes, len(v2.Objects), v2.IsTruncated, err, want)
+		}
+		versions, err := z.ListObjectVersions(ctx, bucket, "stored/", "", "", "/", 1)
+		if err != nil || !slices.Equal(versions.Prefixes, []string{"stored/sub/"}) || versions.IsTruncated {
+			t.Errorf("version prefixes %q, truncated %t, err %v", versions.Prefixes, versions.IsTruncated, err)
+		}
+	}
+	check("stored/sub/")
+	if _, err := z.DeleteObject(ctx, bucket, "stored/sub/x", ObjectOptions{Versioned: true}); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	nullQuorumPut(t, z, bucket, "stored/sub/deep/y", []byte("live"), ObjectOptions{Versioned: true})
+	check("stored/sub/")
+}
+
+func TestWalkDirPrefixProbeDepthFirst(t *testing.T) {
+	root := t.TempDir()
+	for i := range 12 {
+		for j := range 12 {
+			dir := filepath.Join(root, fmt.Sprintf("d%02d", i), fmt.Sprintf("o%02d", j), "sub", "deeper", "key")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, xlStorageFormatFile), []byte("live"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var visits atomic.Int32
+	traceOSCalls(t, func(tr madmin.TraceInfo) {
+		if filepath.Dir(tr.Path) == root && strings.HasPrefix(filepath.Base(tr.Path), "d") {
+			visits.Add(1)
+		}
+	})
+	ok, err := namespaceDirectory(t.Context(), root, false, false, func(string) (bool, error) {
+		return true, nil
+	})
+	if err != nil || !ok || visits.Load() > 1 {
+		t.Fatalf("live prefix visited %d sibling directories, visible=%t, err=%v", visits.Load(), ok, err)
+	}
+}
+
+func TestWalkDirDamagedParent(t *testing.T) {
+	disk, root, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	s := disk.storage
+	ctx := t.Context()
+	put := func(bucket, key string) {
+		t.Helper()
+		fi := newFileInfo(key, 2, 2)
+		fi.ModTime, fi.Erasure.Index, fi.Fresh = UTCNow(), 1, true
+		if err := s.WriteMetadata(ctx, "", bucket, key, fi); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, parent := range []string{"a", "p/a", "p/q/r/a"} {
+		bucket := fmt.Sprintf("damaged-%d", i)
+		if err := s.MakeVol(ctx, bucket); err != nil {
+			t.Fatal(err)
+		}
+		child := parent + "/x"
+		put(bucket, parent)
+		put(bucket, child)
+		file := filepath.Join(root, bucket, parent, xlStorageFormatFile)
+		original, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := func(t *testing.T, base string, recursive bool, want ...string) {
+			t.Helper()
+			var buf bytes.Buffer
+			if err := s.WalkDir(ctx, WalkDirOptions{Bucket: bucket, BaseDir: base, Recursive: recursive}, &buf); err != nil {
+				t.Errorf("base %q, recursive %t: %v", base, recursive, err)
+				return
+			}
+			r := newMetacacheReader(&buf)
+			defer r.Close()
+			var got []string
+			err := r.readFn(func(e metaCacheEntry) bool {
+				if !recursive || e.isObject() {
+					got = append(got, e.name)
+				}
+				return true
+			})
+			if err != io.EOF || !slices.Equal(got, want) {
+				t.Errorf("base %q, recursive %t: got %q (%v), want %q", base, recursive, got, err, want)
+			}
+		}
+		check(t, "", true, parent, child)
+		// A zero-sized object can still have an inline data segment.
+		// Cut into the CRC immediately before it.
+		_, inline, err := isIndexedMetaV2(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, length := range []int{0, 7, 10, 16, len(original) - len(inline) - 1} {
+			t.Run(fmt.Sprintf("%s/length=%d", parent, length), func(t *testing.T) {
+				if err := os.WriteFile(file, original[:length], 0o600); err != nil {
+					t.Fatal(err)
+				}
+				check(t, "", true, child)
+				check(t, "", false, strings.Split(parent, "/")[0]+"/")
+				if base := strings.TrimSuffix(parent, "a"); base != "" {
+					check(t, base, true, child)
+					check(t, base, false, parent+"/")
+				}
+				check(t, parent+"/", false, child)
+			})
+		}
+		// A parent written in an unsupported format also has independent children.
+		original[6] = 0xff
+		if err := os.WriteFile(file, original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		check(t, "", true, child)
+		check(t, "", false, strings.Split(parent, "/")[0]+"/")
+		// Broken metadata alone must not establish a common prefix.
+		if err := os.Remove(filepath.Join(root, bucket, child, xlStorageFormatFile)); err != nil {
+			t.Fatal(err)
+		}
+		check(t, "", false)
+	}
+}
+
+func TestWalkDirErrorHandling(t *testing.T) {
+	disk, root, err := newXLStorageTestSetup(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	ctx := t.Context()
+	const bucket = "walk-errors"
+	s := disk.storage
+	if err := s.MakeVol(ctx, bucket); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{bucket, minioMetaBucket} {
+		dir := filepath.Join(root, b, "prefix", "branch")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		buf := append(xlHeader[:], xlVersionCurrent[:]...)
+		buf = append(buf, 0xc6, 0)
+		if err := os.WriteFile(filepath.Join(dir, xlStorageFormatFile), buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, recursive := range []bool{false, true} {
+			err := s.WalkDir(ctx, WalkDirOptions{Bucket: b, Recursive: recursive}, io.Discard)
+			if b == minioMetaBucket && !errors.Is(err, errFileCorrupt) || b == bucket && err != nil {
+				t.Errorf("%s recursive %t: %v", b, recursive, err)
+			}
+		}
+	}
+	dir := filepath.Join(root, bucket, "prefix")
+	for _, failure := range []error{syscall.EIO, context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF} {
+		if ok, err := namespaceDirectory(ctx, dir, false, false, func(string) (bool, error) {
+			return false, failure
+		}); ok || !errors.Is(err, failure) {
+			t.Errorf("probe with %v: visible=%t err=%v", failure, ok, err)
+		}
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.WalkDir(canceled, WalkDirOptions{Bucket: bucket}, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled walk: %v", err)
+	}
+	// A failure before output can use a fallback. After a stream has
+	// started, even a valid end marker cannot override its final error.
+	opts := listPathRawOptions{
+		bucket: bucket, minDisks: 1, fallbackDisks: []StorageAPI{disk},
+		disks: []StorageAPI{&failedMetadataWalkDisk{disk}},
+	}
+	if err := listPathRaw(ctx, opts); err != nil {
+		t.Fatalf("fallback before output: %v", err)
+	}
+	opts.disks[0] = configWalkLateError{disk}
+	if err := listPathRaw(ctx, opts); err == nil {
+		t.Fatal("terminal drive error reported as successful empty list")
+	}
+
+	t.Run("directory marker errors", func(t *testing.T) {
+		var limit int
+		switch runtime.GOOS {
+		case "linux":
+			limit = 4096
+		case "darwin":
+			limit = 1016 // checkPathLength
+		default:
+			t.Skip("Linux and macOS path limits")
+		}
+		walk := func(base string) error {
+			return s.WalkDir(ctx, WalkDirOptions{Bucket: bucket, BaseDir: base}, io.Discard)
+		}
+		// Only the full metadata path is too long. The unencoded base
+		// fits and would otherwise look like an empty prefix.
+		base := strings.Repeat("d/", (limit-1-len(filepath.Join(root, bucket, xlStorageFormatFile)))/2)
+		if err := walk(base); err != errFileNameTooLong && !isSysErrTooLong(err) {
+			t.Errorf("full marker path: %v", err)
+		}
+		// An actual marker lookup failure must still fail the walk.
+		marker := encodeDirObject("loop/")
+		if err := os.Symlink(marker, filepath.Join(root, bucket, marker)); err != nil {
+			t.Fatal(err)
+		}
+		if err := walk("loop/"); !isSysErrTooManySymlinks(err) {
+			t.Errorf("marker symlink loop: %v", err)
+		}
+	})
 }

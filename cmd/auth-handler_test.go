@@ -20,14 +20,27 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
+	"testing/iotest"
+	"testing/synctest"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/hash"
+	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/logger"
+	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -382,7 +395,7 @@ func TestIsReqAuthenticated(t *testing.T) {
 
 	globalActiveCred = creds
 
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
+	defer startTestIAM(ctx, objLayer, globalEtcdClient)()
 
 	// List of test cases for validating http request authentication.
 	testCases := []struct {
@@ -409,6 +422,205 @@ func TestIsReqAuthenticated(t *testing.T) {
 				t.Fatalf("Test %d: Unexpected S3 error: want %d - got %d (got after reading request %s)", i, testCase.s3Error, s3Error, toAPIError(ctx, err).Code)
 			}
 		}
+	}
+}
+
+func TestAuthenticatedRequestBody(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	data := []byte("document")
+	for _, tc := range []struct {
+		name   string
+		signer signerType
+	}{
+		{"V2", signerV2},
+		{"V4", signerV4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.NewReader(data)
+			r, err := newTestSignedRequest(http.MethodPut, getPutPolicyURL("", "bucket"), src.Size(), src,
+				globalActiveCred.AccessKey, globalActiveCred.SecretKey, tc.signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.RequestURI = r.URL.RequestURI()
+			ctx := newContext(r, httptest.NewRecorder(), "PutBucketPolicy")
+			if code := authenticateRequest(ctx, r, policy.PutBucketPolicyAction); code != ErrNone {
+				t.Fatal(niceError(code))
+			}
+			if n, err := r.Body.Read(nil); n != 0 || err != nil {
+				t.Fatalf("empty read = %d, %v", n, err)
+			}
+			if src.Len() != len(data) {
+				t.Fatal("authentication or a zero-length read consumed the request body")
+			}
+
+			var first [1]byte
+			if n, err := r.Body.Read(first[:]); err != nil || n != 1 || first[0] != data[0] {
+				t.Fatalf("first read = %d, %q, %v", n, first, err)
+			}
+			if src.Len() != 0 {
+				t.Fatal("the first byte was returned before reading the full document")
+			}
+			// A second action check must preserve the current read position.
+			if code := authenticateRequest(ctx, r, policy.PutBucketPolicyAction); code != ErrNone {
+				t.Fatal(niceError(code))
+			}
+			rest, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(rest, data[1:]) {
+				t.Fatalf("remaining body = %q, %v", rest, err)
+			}
+		})
+	}
+}
+
+func TestCreateBucketVerifiedBodyLimit(t *testing.T) {
+	setupSignatureBoundaryTest(t)
+	document := []byte("<CreateBucketConfiguration><LocationConstraint>" + globalMinioDefaultRegion +
+		"</LocationConstraint></CreateBucketConfiguration>")
+	for _, tc := range []struct {
+		name   string
+		signer signerType
+		length int64
+		want   APIErrorCode
+	}{
+		{"V2", signerV2, int64(len(document)), ErrNone},
+		{"V4", signerV4, int64(len(document)), ErrNone},
+		{"V2 over limit", signerV2, maxLocationConstraintSize + 1, ErrEntityTooLarge},
+		{"V4 over limit", signerV4, maxLocationConstraintSize + 1, ErrEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.NewReader(document)
+			r, err := newTestSignedRequest(http.MethodPut, "/bucket", tc.length, src,
+				globalActiveCred.AccessKey, globalActiveCred.SecretKey, tc.signer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.RequestURI = r.URL.RequestURI()
+			ctx := newContext(r, httptest.NewRecorder(), "PutBucket")
+			if code := authenticateRequest(ctx, r, policy.CreateBucketAction); code != tc.want {
+				t.Fatalf("got %v, want %v", niceError(code), niceError(tc.want))
+			}
+			if tc.want != ErrNone {
+				if src.Len() != len(document) {
+					t.Fatal("read a location constraint with an oversized declared length")
+				}
+				return
+			}
+			// The handler parses the same verified document again after authorization.
+			if region, code := parseLocationConstraint(r); code != ErrNone || region != globalMinioDefaultRegion {
+				t.Fatalf("location constraint = %q, %v", region, niceError(code))
+			}
+		})
+	}
+}
+
+func TestRequestBodyDigests(t *testing.T) {
+	data := []byte("document")
+	other := []byte("other")
+	for _, tc := range []struct {
+		name    string
+		md5     string
+		sha     string
+		wrapped bool
+		want    APIErrorCode
+	}{
+		{"both", getMD5HashBase64(data), getSHA256Hash(data), false, ErrNone},
+		{"MD5", getMD5HashBase64(other), "", false, ErrBadDigest},
+		{"SHA256", getMD5HashBase64(data), getSHA256Hash(other), false, ErrContentSHA256Mismatch},
+		{"both over hash reader", getMD5HashBase64(data), getSHA256Hash(data), true, ErrNone},
+		{"MD5 over hash reader", getMD5HashBase64(other), "", true, ErrBadDigest},
+		{"SHA256 over hash reader", getMD5HashBase64(data), getSHA256Hash(other), true, ErrContentSHA256Mismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newRequest := func() *http.Request {
+				t.Helper()
+				r := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(data))
+				if tc.wrapped {
+					inner, err := hash.NewReader(t.Context(), r.Body, -1, "", "", -1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					r.Body = inner
+				}
+				r.Header.Set(xhttp.ContentMD5, tc.md5)
+				if tc.sha != "" {
+					r.Header.Set(xhttp.AmzContentSha256, tc.sha)
+				}
+				if code := prepareRequestBody(t.Context(), r, tc.sha != ""); code != ErrNone {
+					t.Fatal(niceError(code))
+				}
+				return r
+			}
+
+			r := newRequest()
+			if tc.want == ErrNone {
+				got, err := io.ReadAll(io.LimitReader(r.Body, r.ContentLength))
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("document = %q, %v", got, err)
+				}
+			} else {
+				var buf [1]byte
+				for range 2 {
+					n, err := r.Body.Read(buf[:])
+					if n != 0 || toAPIErrorCode(t.Context(), err) != tc.want {
+						t.Fatalf("read = %d, %v, want 0, %v", n, err, tc.want)
+					}
+				}
+			}
+
+			// Archive readers consume the whole body, independent of the document limit.
+			r = newRequest()
+			setVerifiedBodyLimit(r, 1)
+			got, err := io.ReadAll(requestBodyStream(r))
+			if toAPIErrorCode(t.Context(), err) != tc.want || (err == nil && !bytes.Equal(got, data)) {
+				t.Fatalf("full stream = %q, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+
+	r := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(data))
+	original := r.Body
+	if code := prepareRequestBody(t.Context(), r, false); code != ErrNone || r.Body != original {
+		t.Fatalf("expected an unbuffered body without digests, got %T, %v", r.Body, code)
+	}
+
+	r.Header.Set(xhttp.AmzContentSha256, "invalid-hex")
+	if code := prepareRequestBody(t.Context(), r, true); code != ErrContentSHA256Mismatch {
+		t.Fatalf("invalid SHA-256 encoding returned %v", niceError(code))
+	}
+}
+
+func TestVerifiedRequestBodyLimits(t *testing.T) {
+	data := []byte("1234")
+	for _, tc := range []struct {
+		name  string
+		size  int64
+		limit int64
+		want  APIErrorCode
+		body  string
+	}{
+		{"exact", 4, 4, ErrNone, "1234"},
+		{"unknown exact", -1, 4, ErrNone, "1234"},
+		{"declared over limit", 4, 3, ErrEntityTooLarge, ""},
+		{"unknown over limit", -1, 3, ErrEntityTooLarge, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := bytes.NewReader(data)
+			body := &verifiedRequestBody{src: src, size: tc.size, limit: tc.limit}
+			got, err := io.ReadAll(body)
+			if toAPIErrorCode(t.Context(), err) != tc.want || string(got) != tc.body {
+				t.Fatalf("read = %q, %v, want %q, %v", got, err, tc.body, tc.want)
+			}
+			if tc.size > tc.limit && src.Len() != len(data) {
+				t.Fatal("read a body already known to exceed the limit")
+			}
+		})
+	}
+
+	src := io.MultiReader(bytes.NewReader(data), iotest.ErrReader(io.ErrUnexpectedEOF))
+	body := &verifiedRequestBody{src: src, size: -1, limit: 4}
+	if got, err := io.ReadAll(body); len(got) != 0 || err != io.ErrUnexpectedEOF {
+		t.Fatalf("incomplete read = %q, %v", got, err)
 	}
 }
 
@@ -473,7 +685,7 @@ func TestValidateAdminSignature(t *testing.T) {
 	}
 	globalActiveCred = creds
 
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
+	defer startTestIAM(ctx, objLayer, globalEtcdClient)()
 
 	testCases := []struct {
 		AccessKey string
@@ -497,5 +709,330 @@ func TestValidateAdminSignature(t *testing.T) {
 		if s3Error != testCase.ErrCode {
 			t.Errorf("Test %d: Unexpected s3error returned wanted %d, got %d", i+1, testCase.ErrCode, s3Error)
 		}
+	}
+}
+
+func TestObjectRequestListBucketConditions(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	// Each list field independently permits a listing when present. A
+	// separate grant exercises a condition shared with object requests.
+	const grants = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"Null":{"s3:prefix":"false"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"Null":{"s3:delimiter":"false"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"Null":{"s3:max-keys":"false"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"StringEquals":{"aws:UserAgent":"catalog-reader"}}}
+	]}`
+	user := createTestPolicyUser(t, grants)
+	doc := strings.ReplaceAll(grants, `"Effect":`, `"Principal":"*","Effect":`)
+	meta := newBucketMetadata("catalog")
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	for name, cred := range map[string]auth.Credentials{"iam": user, "anonymous": auth.AnonymousCredentials} {
+		t.Run(name, func(t *testing.T) {
+			objectCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: meta.Name, ObjectName: "item"})
+			listCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: meta.Name})
+			for key, value := range map[string]string{"prefix": "daily/", "delimiter": "/", "max-keys": "25"} {
+				query := url.Values{key: {value}}.Encode()
+				list := httptest.NewRequest(http.MethodGet, "/catalog?"+query, nil)
+				if got := authorizeRequest(listCtx, list, policy.ListBucketAction); got != ErrNone {
+					t.Errorf("listing with %s: got %v, want allowed", key, got)
+				}
+				req := httptest.NewRequest(http.MethodGet, "/catalog/item?"+query, nil)
+				if got := authorizeBucketRequest(objectCtx, req, policy.ListBucketAction); got != ErrAccessDenied {
+					t.Errorf("bucket check for object with %s: got %v, want access denied", key, got)
+				}
+				if req.Form.Get(key) != value {
+					t.Errorf("bucket check changed request field %s", key)
+				}
+				req.Header.Set("User-Agent", "catalog-reader")
+				if got := authorizeBucketRequest(objectCtx, req, policy.ListBucketAction); got != ErrNone {
+					t.Errorf("bucket check with matching user agent: got %v, want allowed", got)
+				}
+			}
+		})
+	}
+}
+
+func TestListBucketVersionsAuthorization(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	const grants = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucket",
+		 "Condition":{"StringEquals":{"s3:prefix":["current/","archive/"]}}},
+		{"Effect":"Deny","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucketVersions",
+		 "Condition":{"StringEquals":{"s3:prefix":"archive/"}}},
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog","Action":"s3:ListBucketVersions",
+		 "Condition":{"StringEquals":{"s3:prefix":"history/"}}}
+	]}`
+	user := createTestPolicyUser(t, grants)
+	// Apply the same statements to anonymous callers through the bucket policy.
+	doc := strings.ReplaceAll(grants, `"Effect":`, `"Principal":"*","Effect":`)
+	meta := newBucketMetadata("catalog")
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	check := func(t *testing.T, cred auth.Credentials, action policy.Action, prefix string, want APIErrorCode) {
+		t.Helper()
+		// The explicit authorization target takes precedence over the request's object.
+		reqCtx := logger.SetReqInfo(ctx, &logger.ReqInfo{Cred: cred, BucketName: "other", ObjectName: "item"})
+		req := httptest.NewRequest(http.MethodGet, "/catalog?prefix="+url.QueryEscape(prefix), nil)
+		if got := authorizeTargetWithTags(reqCtx, req, action, meta.Name, "", "", "", nil); got != want {
+			t.Errorf("%s prefix=%q: got %v, want %v", action, prefix, got, want)
+		}
+	}
+	for name, cred := range map[string]auth.Credentials{"iam": user, "anonymous": auth.AnonymousCredentials} {
+		t.Run(name, func(t *testing.T) {
+			check(t, cred, policy.ListBucketVersionsAction, "current/", ErrNone)
+			check(t, cred, policy.ListBucketVersionsAction, "archive/", ErrAccessDenied)
+			check(t, cred, policy.ListBucketAction, "archive/", ErrNone)
+			check(t, cred, policy.ListBucketVersionsAction, "history/", ErrNone)
+			check(t, cred, policy.ListBucketVersionsAction, "other/", ErrAccessDenied)
+		})
+	}
+
+	t.Run("plugin", func(t *testing.T) {
+		startRecordingAuthzPlugin(t, func(args policy.Args) bool { return args.Action != policy.ListBucketAction })
+		check(t, user, policy.ListBucketVersionsAction, "archive/", ErrNone)
+		check(t, auth.AnonymousCredentials, policy.ListBucketVersionsAction, "archive/", ErrAccessDenied)
+	})
+}
+
+func TestCopyObjectLockVersionPolicy(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	const grants = `{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Resource":"arn:aws:s3:::catalog/*",
+		 "Action":["s3:PutObjectRetention","s3:PutObjectLegalHold"],
+		 "Condition":{"Null":{"s3:versionid":"true"}}}
+	]}`
+	user := createTestPolicyUser(t, grants)
+	meta := newBucketMetadata("catalog")
+	doc := strings.ReplaceAll(grants, `"Effect":`, `"Principal":"*","Effect":`)
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	r := httptest.NewRequest(http.MethodPut, "/catalog/copy", nil)
+	r.Header.Set(xhttp.AmzCopySource, "/catalog/source?versionId=7f4b6b5f-bf25-4e98-95df-90cba8070dd8")
+	r.Header.Set(xhttp.AmzObjectLockLegalHold, "ON")
+	r.Header.Set(xhttp.AmzObjectLockMode, "GOVERNANCE")
+	r.Header.Set(xhttp.AmzObjectLockRetainUntilDate, UTCNow().Add(24*time.Hour).Format(time.RFC3339))
+	_, vid := parseCopySource(r)
+	_, r = withCopySourceVersion(ctx, r, vid)
+
+	// A new destination has no named version. A replica may specify one.
+	for name, cred := range map[string]auth.Credentials{"iam": user, "anonymous": auth.AnonymousCredentials} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				version string
+				want    APIErrorCode
+			}{
+				{"", ErrNone},
+				{"  ", ErrNone},
+				{nullVersionID, ErrAccessDenied},
+				{"8cde5204-d3f4-4db5-80d8-ebe0f9be39e8", ErrAccessDenied},
+			} {
+				req := r.Clone(r.Context())
+				if tc.version != "" {
+					req.URL.RawQuery = url.Values{xhttp.VersionID: {tc.version}}.Encode()
+				}
+				req.Form = req.URL.Query()
+				for _, action := range []policy.Action{policy.PutObjectRetentionAction, policy.PutObjectLegalHoldAction} {
+					if got := isPutActionAllowedWithCred(meta.Name, "copy", req, action, nil, cred, false); got != tc.want {
+						t.Errorf("%s version=%q: got %v, want %v", action, tc.version, got, tc.want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestObjectConditionsPerEvaluation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, cred := range []auth.Credentials{auth.AnonymousCredentials, {AccessKey: "reader"}} {
+			query := url.Values{"prefix": {"docs/"}, xhttp.VersionID: {"requested"}}
+			if cred.AccessKey != "" {
+				query.Set(xhttp.AmzCredential, cred.AccessKey)
+				query.Set(xhttp.AmzDate, UTCNow().Format(iso8601Format))
+			}
+			r := httptest.NewRequest(http.MethodGet, "/bucket?"+query.Encode(), nil)
+			r.Form = r.URL.Query()
+			r.Header.Set(xhttp.AmzObjectTagging, "team=docs")
+			ctx := withObjectConditions(t.Context(), r)
+
+			var prefix *string
+			for i, tc := range []struct {
+				action        policy.Action
+				version, tags string
+			}{
+				{policy.DeleteObjectVersionAction, "v1", ""},
+				{policy.DeleteObjectAction, "", ""},
+				{policy.BypassGovernanceRetentionAction, nullVersionID, ""},
+				{policy.GetObjectVersionAction, "v2", "team=docs&stage=ready"},
+				{policy.GetObjectTaggingAction, "v2", "team=docs&stage=ready"},
+				{policy.GetObjectAction, "", "stage=draft"},
+				{policy.GetObjectTaggingAction, "", ""},
+			} {
+				got := buildAuthConditionValues(ctx, r, tc.action, tc.version, "", cred, tc.tags, nil)
+				want := buildAuthConditionValues(t.Context(), r.Clone(t.Context()), tc.action, tc.version, "", cred, tc.tags, nil)
+				if !maps.EqualFunc(got, want, slices.Equal[[]string]) {
+					t.Fatalf("%s version=%q tags=%q: got %v, want %v", tc.action, tc.version, tc.tags, got, want)
+				}
+				if cred.AccessKey != "" && !slices.Equal(got["signatureAge"], []string{strconv.Itoa(i * 1000)}) {
+					t.Fatalf("signatureAge = %v, want %d ms", got["signatureAge"], i*1000)
+				}
+				// A fresh parse would allocate a new slice for the query field.
+				if len(got["prefix"]) != 1 {
+					t.Fatalf("prefix = %v, want one value", got["prefix"])
+				}
+				if prefix != nil && prefix != &got["prefix"][0] {
+					t.Fatal("parsed the request again between object checks")
+				}
+				prefix = &got["prefix"][0]
+				time.Sleep(time.Second)
+			}
+		}
+	})
+}
+
+func TestObjectConditionsScope(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/bucket?versionId=requested", nil)
+	r.Form = r.URL.Query()
+	r.Header.Set(xhttp.AmzObjectTagging, "team=docs")
+	ctx := withObjectConditions(t.Context(), r)
+	cred := auth.Credentials{AccessKey: "reader"}
+	check := func(values map[string][]string, key, want string) {
+		t.Helper()
+		if !slices.Equal(values[key], []string{want}) {
+			t.Errorf("%s = %v, want %q", key, values[key], want)
+		}
+	}
+
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "v1", "west", auth.AnonymousCredentials, "", nil), "LocationConstraint", "west")
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", auth.AnonymousCredentials, "", nil), "LocationConstraint", "east")
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", cred, "", nil), "username", "reader")
+	check(buildAuthConditionValues(ctx, r, policy.ListBucketAction, "", "east", cred, "", nil), "versionid", "requested")
+
+	other := r.Clone(ctx)
+	other.Header.Set(xhttp.AmzObjectTagging, "team=ops")
+	check(buildAuthConditionValues(ctx, other, policy.GetObjectAction, "", "east", cred, "", nil), "RequestObjectTag/team", "ops")
+	override := "team=design"
+	check(buildAuthConditionValues(ctx, r, policy.PutObjectTaggingAction, "", "east", cred, "", &override), "RequestObjectTag/team", "design")
+	check(buildAuthConditionValues(ctx, r, policy.GetObjectAction, "", "east", cred, "", nil), "RequestObjectTag/team", "docs")
+}
+
+func TestStreamCredential(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	user := iamAdminUser(ctx, t, sys, "stream-reader", "consoleAdmin")
+	if !adminStreamAllowed(req, user, policy.TraceAdminAction) {
+		t.Fatal("active reader lost access")
+	}
+
+	_, err := sys.SetUserStatus(ctx, user.AccessKey, madmin.AccountDisabled)
+	mustIAM(t, err)
+	if adminStreamAllowed(req, user, policy.TraceAdminAction) {
+		t.Fatal("disabled reader retained access")
+	}
+	_, err = sys.SetUserStatus(ctx, user.AccessKey, madmin.AccountEnabled)
+	mustIAM(t, err)
+	mustIAM(t, sys.SetUserSecretKey(ctx, user.AccessKey, "new-stream-reader-secret"))
+	if _, _, code := streamCredential(req, user); code != ErrSignatureDoesNotMatch {
+		t.Fatalf("old signing key returned %v", code)
+	}
+	user.SecretKey = "new-stream-reader-secret"
+	if !adminStreamAllowed(req, user, policy.TraceAdminAction) {
+		t.Fatal("current signing key rejected")
+	}
+
+	// Service account policy edits refresh the stored claims while the
+	// signing key remains valid for actions still granted.
+	svc := iamAdminServiceAccount(ctx, t, sys, user.AccessKey, "stream-service", "")
+	if !adminStreamAllowed(req, svc, policy.TraceAdminAction) {
+		t.Fatal("inherited permission rejected")
+	}
+	sp, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"admin:ServerInfo"}]}`))
+	mustIAM(t, err)
+	_, err = sys.UpdateServiceAccount(ctx, svc.AccessKey, updateServiceAccountOpts{sessionPolicy: sp})
+	mustIAM(t, err)
+	if adminStreamAllowed(req, svc, policy.TraceAdminAction) || !adminStreamAllowed(req, svc, policy.ServerInfoAdminAction) {
+		t.Fatal("stream did not use the current service account policy")
+	}
+}
+
+// The synctest clock starts at midnight UTC on 2000-01-01. Allow each
+// stream to run through one full second, then end its grant at the next tick.
+func TestStreamPolicyWindow(t *testing.T) {
+	ctx, _ := iamAdminFixture(t)
+	const window = `"Condition":{"DateLessThan":{"aws:CurrentTime":"2000-01-01T00:00:02Z"}}`
+	const bucketGrant = `"Action":"s3:ListenBucketNotification","Resource":"arn:aws:s3:::photos"`
+	const events = "?events=s3:ObjectCreated:*&ping=30"
+	mustIAM(t, newObjectLayerFn().MakeBucket(ctx, "photos", MakeBucketOptions{}))
+	meta := newBucketMetadata("photos")
+	doc := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",` + bucketGrant + `,` + window + `}]}`
+	bp, err := policy.ParseBucketPolicyConfig(strings.NewReader(doc), meta.Name)
+	mustIAM(t, err)
+	meta.policyConfig = bp
+	globalBucketMetadataSys.Set(meta.Name, meta)
+
+	admin := adminAPIHandlers{}
+	listen := objectAPIHandlers{ObjectAPI: newObjectLayerFn}.ListenNotificationHandler
+	for _, tc := range []struct {
+		name, path, grant, bucket string
+		handler                   http.HandlerFunc
+	}{
+		{"trace", "/trace?s3=true", `"Action":"admin:ServerTrace"`, "", admin.TraceHandler},
+		{"console", "/log", `"Action":"admin:ConsoleLog"`, "", admin.ConsoleLogHandler},
+		{"metrics", fmt.Sprintf("/metrics?types=%d&n=4", madmin.MetricsScanner), `"Action":"admin:ServerInfo"`, "", admin.MetricsHandler},
+		{"server", "/" + events, `"Action":"s3:ListenNotification","Resource":"arn:aws:s3:::*"`, "", listen},
+		{"bucket", "/photos" + events, bucketGrant, "photos", listen},
+		{"anonymous", "/photos" + events, "", "photos", listen},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cred auth.Credentials
+			if tc.grant != "" {
+				cred = createTestPolicyUser(t, `{"Version":"2012-10-17","Statement":[{"Effect":"Allow",`+tc.grant+`,`+window+`}]}`)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				req, err := newTestSignedRequestV4(http.MethodGet, "http://localhost"+tc.path, 0, nil, cred.AccessKey, cred.SecretKey, nil)
+				mustIAM(t, err)
+				mustIAM(t, req.ParseForm())
+				if tc.bucket != "" {
+					req = mux.SetURLVars(req, map[string]string{"bucket": tc.bucket})
+				}
+				if req.Form.Has("events") {
+					req.Header.Set(mirrorListenHeader, mirrorListenReady)
+				}
+				rec := httptest.NewRecorder()
+				ctx, cancel := context.WithTimeout(newContext(req, rec, tc.name), 5*time.Second)
+				defer cancel()
+				if tc.name == "console" {
+					// Avoid registering a process-wide log target for this test.
+					mustIAM(t, globalConsoleSys.pubsub.Subscribe(madmin.LogMaskAll, nil, ctx.Done(), nil))
+				}
+				start := time.Now()
+				tc.handler(rec, req.WithContext(ctx))
+				if rec.Code != http.StatusOK || !rec.Flushed {
+					t.Fatalf("stream did not open: %d %q", rec.Code, rec.Body.String())
+				}
+				if elapsed := time.Since(start); elapsed != 2*time.Second {
+					t.Fatalf("stream ended after %v, want 2s", elapsed)
+				}
+				if tc.name == "metrics" && strings.Count(rec.Body.String(), "\n") != 2 {
+					t.Fatalf("expected two samples: %s", rec.Body.String())
+				}
+				if req.Form.Has("events") && rec.Body.String() != peerListenHeartbeat {
+					t.Fatalf("unexpected listener response: %q", rec.Body.String())
+				}
+			})
+		})
 	}
 }

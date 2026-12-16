@@ -294,6 +294,261 @@ func TestSiteReplicationServiceAccountEdits(t *testing.T) {
 	})
 }
 
+func TestSiteReplicationServiceAccountScope(t *testing.T) {
+	site := newSvcAccSite(t)
+	local, _, err := site.sys.NewServiceAccount(site.ctx, globalActiveCred.AccessKey, nil, newServiceAccountOpts{})
+	mustIAM(t, err)
+	shared := site.service(t, "snapshot-shared")
+
+	mustIAM(t, globalSiteReplicationSys.syncToAllPeers(site.ctx, madmin.SRAddOptions{}))
+	if sent := site.items(shared.AccessKey); len(sent) != 1 || sent[0].SvcAccChange.Create == nil || sent[0].SvcAccChange.Create.Parent != site.parent.AccessKey {
+		t.Fatal("initial sync must send one snapshot of the user's service account")
+	}
+	if len(site.items(local.AccessKey)) != 0 {
+		t.Fatal("initial sync sent a service account of root")
+	}
+
+	// Healing and edits identify the account by key alone.
+	for _, change := range []*madmin.SRSvcAccChange{
+		{Create: &madmin.SRSvcAccCreate{AccessKey: local.AccessKey}},
+		{Update: &madmin.SRSvcAccUpdate{AccessKey: local.AccessKey}},
+	} {
+		mustIAM(t, globalSiteReplicationSys.IAMChangeHook(site.ctx, madmin.SRIAMItem{
+			Type:         madmin.SRIAMItemSvcAcc,
+			SvcAccChange: change,
+		}))
+	}
+	if len(site.items(local.AccessKey)) != 0 {
+		t.Error("the change hook sent a service account of root")
+	}
+	if u, ok := site.stored(t, local.AccessKey); !ok || u.Credentials.ParentUser != globalActiveCred.AccessKey {
+		t.Error("root's service account must remain available locally")
+	}
+}
+
+func wantLocalCredentialError(t *testing.T, err error) {
+	t.Helper()
+	var sr SRError
+	if !errors.As(err, &sr) || sr.Code != ErrSiteReplicationInvalidRequest || !errors.Is(err, errIAMLocalCredential) {
+		t.Fatalf("expected a site-local credential error, got %v", err)
+	}
+}
+
+func TestSiteReplicationPeerCredentialScope(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	root := globalActiveCred.AccessKey
+	peer := &globalSiteReplicationSys
+	user := iamAdminUser(ctx, t, sys, "team.reader@example.org", "")
+	at := UTCNow()
+	wantLocalCredentialError(t, peer.PeerIAMUserChangeHandler(ctx, &madmin.SRIAMUser{AccessKey: root, IsDeleteReq: true}, at))
+	boundary := iamReplicationItem{
+		SRIAMItem:      madmin.SRIAMItem{Type: iamUserBoundaryType, UpdatedAt: at},
+		UserRevocation: &iamUserBoundary{User: root, Before: at},
+	}
+	wantLocalCredentialError(t, applyIAMReplicationItem(ctx, boundary))
+	for _, key := range []string{root, siteReplicatorSvcAcc} {
+		for _, change := range []*madmin.SRSvcAccChange{
+			{Create: &madmin.SRSvcAccCreate{AccessKey: "local-service", Parent: key}},
+			{Create: &madmin.SRSvcAccCreate{AccessKey: key, Parent: user.AccessKey}},
+			{Update: &madmin.SRSvcAccUpdate{AccessKey: key}},
+			{Delete: &madmin.SRSvcAccDelete{AccessKey: key}},
+		} {
+			wantLocalCredentialError(t, peer.PeerSvcAccChangeHandler(ctx, change, at))
+		}
+		wantLocalCredentialError(t, peer.PeerSTSAccHandler(ctx, &madmin.SRSTSCredential{AccessKey: "local-temp", ParentUser: key}, at))
+		wantLocalCredentialError(t, peer.PeerSTSAccHandler(ctx, &madmin.SRSTSCredential{AccessKey: key, ParentUser: user.AccessKey}, at))
+		wantLocalCredentialError(t, applyIAMReplicationItem(ctx, iamReplicationItem{
+			SRIAMItem: madmin.SRIAMItem{Type: iamSTSDeleteType, Name: key, UpdatedAt: at},
+		}))
+	}
+
+	// A regular user's boundary still applies at its original time.
+	boundary.UserRevocation.User = user.AccessKey
+	boundary.UpdatedAt = at.Add(time.Minute)
+	mustIAM(t, applyIAMReplicationItem(ctx, boundary))
+	r, err := loadIAMRevision(ctx, sys.store, getUserIdentityPath(user.AccessKey, regUser))
+	mustIAM(t, err)
+	if !r.Deleted || !r.RevokedBefore.Equal(at) {
+		t.Fatal("regular user's revocation lost its original time")
+	}
+
+	// A delete can arrive without a create. Preserve canonical legacy
+	// names even when new local users cannot contain a reserved character.
+	const legacy = "team=reader@example.org"
+	mustIAM(t, peer.PeerIAMUserChangeHandler(ctx, &madmin.SRIAMUser{AccessKey: legacy, IsDeleteReq: true}, at))
+	r, err = loadIAMRevision(ctx, sys.store, getUserIdentityPath(legacy, regUser))
+	mustIAM(t, err)
+	if !r.Deleted || !r.UpdatedAt.Equal(at) {
+		t.Fatal("missing deletion for a canonical legacy user name")
+	}
+}
+
+func TestSiteReplicationPeerSTSOwner(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	secret, err := getTokenSigningKey()
+	mustIAM(t, err)
+	local, err := auth.GetNewCredentialsWithMetadata(map[string]any{
+		"exp": UTCNow().Add(time.Hour).Unix(), parentClaim: globalActiveCred.AccessKey,
+	}, secret)
+	mustIAM(t, err)
+	local.ParentUser = globalActiveCred.AccessKey
+	// The signed parent is checked even before this key exists locally.
+	peer := &madmin.SRSTSCredential{
+		AccessKey: local.AccessKey, SecretKey: local.SecretKey, SessionToken: local.SessionToken,
+		ParentUser: f.parent.AccessKey, ParentPolicyMapping: "readwrite",
+	}
+	wantLocalCredentialError(t, globalSiteReplicationSys.PeerSTSAccHandler(f.ctx, peer, UTCNow()))
+
+	// Another server issued the token, so only storage knows the owner.
+	created, err := f.sibling(t).SetTempUser(f.ctx, local.AccessKey, local, "")
+	mustIAM(t, err)
+	at := created.Add(time.Minute)
+	// With a regular parent in both places, storage decides ownership.
+	shared, err := auth.CreateNewCredentialsWithMetadata(local.AccessKey, local.SecretKey, map[string]any{
+		"exp": local.Expiration.Unix(), parentClaim: f.parent.AccessKey,
+	}, secret)
+	mustIAM(t, err)
+	peer.SessionToken = shared.SessionToken
+	wantLocalCredentialError(t, globalSiteReplicationSys.PeerSTSAccHandler(f.ctx, peer, at))
+	var mp MappedPolicy
+	if err := f.sys.store.loadIAMConfig(f.ctx, &mp, getMappedPolicyPath(f.parent.AccessKey, stsUser, false)); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("expected no new STS policy mapping, got %v", err)
+	}
+	item := iamReplicationItem{
+		SRIAMItem:    madmin.SRIAMItem{Type: iamSTSDeleteType, Name: local.AccessKey, UpdatedAt: at},
+		STSExpiresAt: local.Expiration.Add(globalMaxSkewTime),
+	}
+	wantLocalCredentialError(t, applyIAMReplicationItem(f.ctx, item))
+	r, err := loadIAMRevision(f.ctx, f.sys.store, getUserIdentityPath(local.AccessKey, stsUser))
+	mustIAM(t, err)
+	if r.Deleted || !r.UpdatedAt.Equal(created) || r.Credentials.ParentUser != local.ParentUser {
+		t.Fatal("local token changed")
+	}
+	revoked, err := f.sys.store.RevokeTokens(f.ctx, local.ParentUser, "")
+	mustIAM(t, err)
+	if len(revoked) != 1 || revoked[0] != local.AccessKey {
+		t.Fatal("local revocation must still remove the token")
+	}
+}
+
+func TestSiteReplicationPeerCredentialKinds(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	peer := &globalSiteReplicationSys
+	root := globalActiveCred.AccessKey
+	service := iamAdminServiceAccount(f.ctx, t, f.sys, root, "local-service", "")
+	secret, err := getTokenSigningKey()
+	mustIAM(t, err)
+	exp := UTCNow().Add(time.Hour).Unix()
+	token, err := auth.GetNewCredentialsWithMetadata(map[string]any{"exp": exp, parentClaim: root}, secret)
+	mustIAM(t, err)
+	token.ParentUser = root
+	_, err = f.sibling(t).SetTempUser(f.ctx, token.AccessKey, token, "")
+	mustIAM(t, err)
+
+	// A regular account must not displace either a cached service
+	// account or a temporary credential known only to storage.
+	at := UTCNow().Add(time.Minute)
+	for _, key := range []string{service.AccessKey, token.AccessKey} {
+		req := madmin.AddOrUpdateUserReq{SecretKey: "ordinary-user-secret", Status: madmin.AccountEnabled}
+		wantLocalCredentialError(t, peer.PeerIAMUserChangeHandler(f.ctx, &madmin.SRIAMUser{AccessKey: key, UserReq: &req}, at))
+		wantLocalCredentialError(t, peer.PeerIAMUserChangeHandler(f.ctx, &madmin.SRIAMUser{AccessKey: key, IsDeleteReq: true}, at))
+	}
+	candidate, err := auth.CreateNewCredentialsWithMetadata(service.AccessKey, "temporary-test-secret", map[string]any{
+		"exp": exp, parentClaim: f.parent.AccessKey,
+	}, secret)
+	mustIAM(t, err)
+	wantLocalCredentialError(t, peer.PeerSTSAccHandler(f.ctx, &madmin.SRSTSCredential{
+		AccessKey: service.AccessKey, SecretKey: candidate.SecretKey, SessionToken: candidate.SessionToken, ParentUser: f.parent.AccessKey,
+	}, at))
+	wantLocalCredentialError(t, applyIAMReplicationItem(f.ctx, iamReplicationItem{
+		SRIAMItem: madmin.SRIAMItem{Type: iamSTSDeleteType, Name: service.AccessKey, UpdatedAt: at},
+	}))
+	// A user lookup may have populated the token cache. Use a cold
+	// cache to exercise the storage check for service snapshots too.
+	cache := f.sys.store.lock()
+	delete(cache.iamSTSAccountsMap, token.AccessKey)
+	f.sys.store.unlock()
+	wantLocalCredentialError(t, peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
+		Create: &madmin.SRSvcAccCreate{AccessKey: token.AccessKey, Parent: f.parent.AccessKey, SecretKey: "shared-service-secret"},
+	}, at))
+	mustIAM(t, f.sys.store.UserNotificationHandler(f.ctx, token.AccessKey, stsUser))
+	if _, ok := f.sys.store.GetUser(token.AccessKey); !ok {
+		t.Fatal("expected the local token in the cache before the service account deletion")
+	}
+	wantLocalCredentialError(t, peer.PeerSvcAccChangeHandler(f.ctx, &madmin.SRSvcAccChange{
+		Delete: &madmin.SRSvcAccDelete{AccessKey: token.AccessKey},
+	}, at))
+
+	for _, cred := range []auth.Credentials{service, token} {
+		if u, ok := f.sys.store.GetUser(cred.AccessKey); !ok || u.Credentials.ParentUser != root || u.Credentials.SecretKey != cred.SecretKey {
+			t.Fatal("peer item displaced a local credential in the cache")
+		}
+		for _, kind := range []IAMUserType{regUser, svcUser, stsUser} {
+			if kind == svcUser && cred.AccessKey == service.AccessKey || kind == stsUser && cred.AccessKey == token.AccessKey {
+				continue
+			}
+			var u UserIdentity
+			if err := f.sys.store.loadIAMConfig(f.ctx, &u, getUserIdentityPath(cred.AccessKey, kind)); !errors.Is(err, errConfigNotFound) {
+				t.Fatalf("unexpected record of kind %v: %v", kind, err)
+			}
+		}
+	}
+}
+
+func TestSiteReplicationPeerServiceAccountOwner(t *testing.T) {
+	f := newGroupRefreshFixture(t)
+	const key = "local-owner"
+	// Keep the previous owner's account cached across a local recreation.
+	f.service(t, key)
+	cached, _ := f.sys.store.GetUser(key)
+	mustIAM(t, f.sys.DeleteServiceAccount(f.ctx, key, false))
+	_, created, err := f.sys.NewServiceAccount(f.ctx, globalActiveCred.AccessKey, nil, newServiceAccountOpts{
+		accessKey: key, secretKey: "local-service-secret",
+	})
+	mustIAM(t, err)
+	want := svcAccStored(t, f, key)
+	cache := f.sys.store.lock()
+	cache.iamUsersMap[key] = cached
+	f.sys.store.unlock()
+
+	for _, change := range []*madmin.SRSvcAccChange{
+		{Create: &madmin.SRSvcAccCreate{AccessKey: key, Parent: f.parent.AccessKey, SecretKey: "shared-service-secret"}},
+		{Update: &madmin.SRSvcAccUpdate{AccessKey: key, Description: "updated"}},
+		{Delete: &madmin.SRSvcAccDelete{AccessKey: key}},
+	} {
+		item := iamReplicationItem{SRIAMItem: madmin.SRIAMItem{
+			Type: madmin.SRIAMItemSvcAcc, UpdatedAt: created.Add(time.Minute), SvcAccChange: change,
+		}}
+		wantLocalCredentialError(t, applyIAMReplicationItem(f.ctx, item))
+		wantSvcAccRecord(t, "stored local account", svcAccStored(t, f, key), want)
+	}
+
+	// Revoking the previous owner also visits its cached children. Keep
+	// the current local account while removing an actual child.
+	sibling := f.service(t, "shared-child")
+	at := created.Add(2 * time.Minute)
+	mustIAM(t, applyIAMReplicationItem(f.ctx, iamReplicationItem{
+		SRIAMItem:      madmin.SRIAMItem{Type: iamUserBoundaryType, UpdatedAt: at},
+		UserRevocation: &iamUserBoundary{User: f.parent.AccessKey, Before: at},
+	}))
+	wantSvcAccRecord(t, "after parent revocation", svcAccStored(t, f, key), want)
+	r, err := loadIAMRevision(f.ctx, f.sys.store, getUserIdentityPath(sibling.AccessKey, svcUser))
+	mustIAM(t, err)
+	if !r.Deleted {
+		t.Fatal("revocation must clean up the current child")
+	}
+
+	// Local maintenance remains available, and a deleted key can be reused.
+	mustIAM(t, f.sys.LoadServiceAccount(f.ctx, key))
+	mustIAM(t, f.sys.DeleteServiceAccount(f.ctx, key, false))
+	owner := iamAdminUser(f.ctx, t, f.sys, "new-shared-owner", "")
+	shared := &madmin.SRSvcAccChange{Create: &madmin.SRSvcAccCreate{AccessKey: key, Parent: owner.AccessKey, SecretKey: "shared-service-secret"}}
+	mustIAM(t, globalSiteReplicationSys.PeerSvcAccChangeHandler(f.ctx, shared, at.Add(time.Minute)))
+	if got := svcAccStored(t, f, key); got.Parent != owner.AccessKey {
+		t.Fatal("deleted key was not available to a later shared account")
+	}
+}
+
 // Another server of the site restricted, rotated and disabled the account,
 // and this server's cache has not heard of it. What this server sends, and
 // exports, is the account that is stored.

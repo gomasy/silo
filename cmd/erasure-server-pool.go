@@ -25,7 +25,6 @@ import (
 	"io"
 	"math/rand"
 	"net/http"
-	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -521,6 +520,26 @@ func (z *erasureServerPools) getPoolInfoExistingWithOpts(ctx context.Context, bu
 	}
 	wg.Wait()
 
+	if opts.putLookup && !z.SinglePool() && !isMinioMetaBucketName(bucket) {
+		// Overwriting a healthy duplicate cannot resolve an unreadable
+		// pool. A single inconsistent set can be replaced in place. Never
+		// relocate an unresolved object or guess between recovery targets.
+		recoverIdx := -1
+		for i, info := range poolObjInfos {
+			if poolCopy(info.ObjInfo, info.Err) || isErrObjectNotFound(info.Err) || isErrVersionNotFound(info.Err) {
+				continue
+			}
+			var q InsufficientReadQuorum
+			if !errors.As(info.Err, &q) || q.Type != RQInconsistentMeta || recoverIdx >= 0 || z.IsSuspended(i) || z.IsPoolRebalancing(i) {
+				return info, nil, info.Err
+			}
+			recoverIdx = i
+		}
+		if recoverIdx >= 0 {
+			return poolObjInfos[recoverIdx], nil, nil
+		}
+	}
+
 	// Sort the objInfos such that we always serve latest
 	// this is a defensive change to handle any duplicate
 	// content that may have been created, we always serve
@@ -633,36 +652,40 @@ func (z *erasureServerPools) getPoolIdxNoLock(ctx context.Context, bucket, objec
 	return idx, nil
 }
 
-// getPoolIdx returns the found previous object and its corresponding pool idx,
-// if none are found falls back to most available space pool, this function is
-// designed to be only used by PutObject, CopyObject (newObject creation) and NewMultipartUpload.
-func (z *erasureServerPools) getPoolIdx(ctx context.Context, bucket, object string, size int64) (idx int, err error) {
-	return z.getWritePoolIdx(ctx, bucket, object, size, false)
-}
-
 // getWritePoolIdx keeps the write-allocation policy when the caller already
 // holds the pools-layer object lock and must not reacquire a set read lock.
 func (z *erasureServerPools) getWritePoolIdx(ctx context.Context, bucket, object string, size int64, noLock bool) (idx int, err error) {
-	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, ObjectOptions{
-		NoLock:             noLock,
-		SkipDecommissioned: true,
-		SkipRebalancing:    true,
-	})
+	idx, _, err = z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: noLock})
+	return idx, err
+}
+
+func (z *erasureServerPools) getWritePoolIdxWithOpts(ctx context.Context, bucket, object string, size int64, opts ObjectOptions) (idx int, recovery bool, err error) {
+	opts.SkipDecommissioned = true
+	opts.SkipRebalancing = true
+	pinfo, _, err := z.getPoolInfoExistingWithOpts(ctx, bucket, object, opts)
 
 	if err != nil && !isErrObjectNotFound(err) {
-		return -1, err
+		return -1, false, err
+	}
+	// The request can expire while releasing the lookup lock. A canceled
+	// capacity check can otherwise make a healthy pool look full.
+	if err := ctx.Err(); err != nil {
+		return -1, false, err
 	}
 
 	idx = pinfo.Index
 	if isErrObjectNotFound(err) || pinfo.Err == nil {
 		// will generate a temp object
 		idx = z.getAvailablePoolIdx(ctx, bucket, object, size)
+		if err := ctx.Err(); err != nil {
+			return -1, false, err
+		}
 		if idx < 0 {
-			return -1, toObjectErr(errDiskFull)
+			return -1, false, toObjectErr(errDiskFull)
 		}
 	}
 
-	return idx, nil
+	return idx, isErrReadQuorum(pinfo.Err), nil
 }
 
 func (z *erasureServerPools) Shutdown(ctx context.Context) error {
@@ -857,94 +880,206 @@ func (z *erasureServerPools) NSScanner(ctx context.Context, updates chan<- DataU
 	return firstErr
 }
 
-// MakeBucket - creates a new bucket across all serverPools simultaneously
-// even if one of the sets fail to create buckets, we proceed all the successful
-// operations.
-func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
-	// Verify if bucket is valid.
-	if !isMinioMetaBucketName(bucket) {
-		if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
-			return BucketNameInvalid{Bucket: bucket}
-		}
-
-		if !opts.NoLock {
-			// Lock the bucket name before creating.
-			lk := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
-			lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
-			if err != nil {
-				return err
-			}
-
-			ctx = lkctx.Context()
-			defer lk.Unlock(lkctx)
+func (z *erasureServerPools) probeBucketVolumes(ctx context.Context, bucket string) ([]VolInfo, []error) {
+	var disks []StorageAPI
+	for _, pool := range z.serverPools {
+		for _, set := range pool.sets {
+			disks = append(disks, set.getDisks()...)
 		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, globalDriveConfig.GetMaxTimeout())
+	defer cancel()
+	vols := make([]VolInfo, len(disks))
+	g := errgroup.WithNErrs(len(disks)).WithConcurrency(32)
+	for i, disk := range disks {
+		g.Go(func() error {
+			if disk == OfflineDisk {
+				return errDiskNotFound
+			}
+			v, err := disk.StatVol(ctx, bucket)
+			vols[i] = v
+			return err
+		}, i)
+	}
+	errs := g.Wait()
+	return vols, errs
+}
 
-	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
-		if _, ok := err.(BucketExists); !ok {
-			// Delete created buckets, ignoring errors.
-			z.DeleteBucket(context.Background(), bucket, DeleteBucketOptions{
-				NoLock:     true,
-				NoRecreate: true,
-			})
+// checkBucketVolumes distinguishes a new name from an existing bucket with
+// missing volumes. HeadBucket's quorum reduction can hide a minority of
+// existing volumes. Even one prevents us from resetting the configuration.
+func (z *erasureServerPools) checkBucketVolumes(ctx context.Context, bucket string) (partial bool, err error) {
+	_, errs := z.probeBucketVolumes(ctx, bucket)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	present, missing := 0, 0
+	for _, err := range errs {
+		if err == nil {
+			present++
+		} else if errors.Is(err, errVolumeNotFound) {
+			missing++
 		}
+	}
+	switch {
+	case len(errs) == 0:
+		return false, InsufficientWriteQuorum{Bucket: bucket}
+	case present == len(errs):
+		return false, BucketExists{Bucket: bucket}
+	case present > 0:
+		return true, nil
+	case missing == len(errs):
+		// Only unanimous absence permits replacing stale metadata from a
+		// deleted bucket. A genuine recreate must not inherit its policy.
+		return false, nil
+	}
+
+	// Storage clients can be offline while the volume peers are ready.
+	// In degraded mode require both a negative peer lookup and no stored
+	// metadata. A silent drive could hold the last volume of a partial create.
+	if _, err := z.s3Peer.GetBucketInfo(ctx, bucket, BucketOptions{}); !isErrBucketNotFound(err) {
+		return false, InsufficientWriteQuorum{Bucket: bucket}
+	}
+	key := pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile)
+	if err = checkConfig(ctx, z, key); errors.Is(err, errConfigNotFound) {
+		// A new consolidated record would also hide standalone legacy
+		// policies or lock settings, even though their files survive.
+		meta := newBucketMetadata(bucket)
+		configs, err := meta.getAllLegacyConfigs(ctx, z)
+		if err != nil || len(configs) == 0 {
+			return false, err
+		}
+	} else if err != nil {
+		return false, err
+	}
+	return false, InsufficientWriteQuorum{Bucket: bucket}
+}
+
+// MakeBucket persists and publishes the configuration before making volumes
+// visible to object writers. A failed save or peer call can have committed.
+// Never undo it with DeleteBucket: the name lock does not exclude object PUTs.
+func (z *erasureServerPools) MakeBucket(ctx context.Context, bucket string, opts MakeBucketOptions) error {
+	if isMinioMetaBucketName(bucket) {
+		if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+			return err
+		}
+		meta := newBucketMetadata(bucket)
+		meta.SetCreatedAt(opts.CreatedAt)
+		return toObjectErr(meta.Save(context.Background(), z), bucket)
+	}
+	if err := s3utils.CheckValidBucketNameStrict(bucket); err != nil {
+		return BucketNameInvalid{Bucket: bucket}
+	}
+	if !opts.NoLock {
+		lk := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
+		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+		if err != nil {
+			return err
+		}
+		ctx = lkctx.Context()
+		defer lk.Unlock(lkctx)
+	}
+
+	var partial bool
+	if !opts.ForceCreate {
+		var err error
+		partial, err = z.checkBucketVolumes(ctx, bucket)
+		if err != nil {
+			return toObjectErr(err, bucket)
+		}
+	}
+	if err := z.prepareBucketMetadata(ctx, bucket, opts, partial); err != nil {
+		return toObjectErr(err, bucket)
+	}
+	if partial {
+		// This force flag applies only to mkdir. Existing metadata is unchanged.
+		opts.ForceCreate = true
+	}
+	if err := z.s3Peer.MakeBucket(ctx, bucket, opts); err != nil {
+		return err
+	}
+	if partial {
+		// Preserve the existing-bucket response and the S3 protection check.
+		return BucketExists{Bucket: bucket}
+	}
+	return nil
+}
+
+// prepareBucketMetadata runs under the bucket name lock. Refresh peers after
+// releasing metadata.lock: they may have cached defaults for a missing bucket,
+// and a partial MakeBucket can expose volumes even when the caller sees 503.
+func (z *erasureServerPools) prepareBucketMetadata(ctx context.Context, bucket string, opts MakeBucketOptions, partial bool) error {
+	ctx, unlock, err := lockBucketMetadata(ctx, z, bucket)
+	if err != nil {
+		return err
+	}
+	var published bool
+	defer func() {
+		unlock()
+		if published && globalIsDistErasure {
+			globalNotificationSys.LoadBucketMetadata(GlobalContext, bucket)
+		}
+	}()
+
+	if partial {
+		err = z.publishStoredBucketMetadata(ctx, bucket, opts.LockEnabled)
+		published = err == nil
 		return err
 	}
 
-	if isMinioMetaBucketName(bucket) {
-		meta := newBucketMetadata(bucket)
-		meta.SetCreatedAt(opts.CreatedAt)
-		if err := meta.Save(context.Background(), z); err != nil {
-			return toObjectErr(err, bucket)
-		}
-		globalBucketMetadataSys.Set(bucket, meta)
-		return nil
-	}
-
-	ctx, unlock, err := lockBucketMetadata(ctx, z, bucket)
-	if err != nil {
-		return toObjectErr(err, bucket)
-	}
-	err = func() error {
-		defer unlock()
-		meta := newBucketMetadata(bucket)
-		if opts.ForceCreate {
-			existing, err := loadBucketMetadataParse(ctx, z, bucket, true)
-			if err == nil {
-				meta = existing
-			} else if !errors.Is(err, errConfigNotFound) {
-				return err
-			}
-		}
-		if meta.Created.IsZero() {
-			meta.SetCreatedAt(opts.CreatedAt)
-		}
-		if opts.LockEnabled {
-			if err := enablePeerBucketVersioning(&meta, true); err != nil {
-				return err
-			}
-			if len(meta.ObjectLockConfigXML) == 0 {
-				meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
-				meta.ObjectLockConfigUpdatedAt = meta.Created
-			}
-		}
-		if opts.VersioningEnabled {
-			if err := enablePeerBucketVersioning(&meta, opts.LockEnabled); err != nil {
-				return err
-			}
-		}
-		if err = meta.Save(bgContext(ctx), z); err != nil {
+	meta := newBucketMetadata(bucket)
+	if opts.ForceCreate {
+		// Site replication and imports explicitly adopt an existing bucket.
+		meta, err = loadBucketMetadataParse(ctx, z, bucket, true)
+		if err != nil {
 			return err
 		}
-		globalBucketMetadataSys.Set(bucket, meta)
-		return nil
-	}()
-	if err != nil {
-		return toObjectErr(err, bucket)
 	}
-
-	// Success.
+	if meta.Created.IsZero() {
+		meta.SetCreatedAt(opts.CreatedAt)
+	}
+	if opts.LockEnabled || opts.VersioningEnabled {
+		if err := enablePeerBucketVersioning(&meta, opts.LockEnabled); err != nil {
+			return err
+		}
+	}
+	if opts.LockEnabled && len(meta.ObjectLockConfigXML) == 0 {
+		meta.ObjectLockConfigXML = enabledBucketObjectLockConfig
+		meta.ObjectLockConfigUpdatedAt = meta.Created
+	}
+	if err := meta.Save(bgContext(ctx), z); err != nil {
+		// An adoption may have committed despite lost replies. Publish only
+		// what can be read back, never the attempted in-memory edit.
+		if opts.ForceCreate {
+			published = z.publishStoredBucketMetadata(bgContext(ctx), bucket, false) == nil
+		}
+		return err
+	}
+	globalBucketMetadataSys.Set(bucket, meta)
+	published = true
 	return nil
+}
+
+// publishStoredBucketMetadata requires a complete, readable record. Do not
+// migrate, rewrite, or infer ownership from bare or legacy directories.
+func (z *erasureServerPools) publishStoredBucketMetadata(ctx context.Context, bucket string, requireLock bool) error {
+	meta, err := readBucketMetadata(ctx, z, bucket)
+	if err != nil && !errors.Is(err, errConfigNotFound) {
+		return err
+	}
+	if meta.Created.IsZero() {
+		return InsufficientWriteQuorum{Bucket: bucket}
+	}
+	if requireLock {
+		locked, err := meta.hasFullObjectLock()
+		if err != nil {
+			return err
+		}
+		if !locked {
+			return BucketExists{Bucket: bucket}
+		}
+	}
+	return meta.publishStored(ctx, z, bucket)
 }
 
 func (z *erasureServerPools) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (gr *GetObjectReader, err error) {
@@ -1105,10 +1240,10 @@ func (z *erasureServerPools) getLatestObjectInfoWithIdx(ctx context.Context, buc
 	}
 	wg.Wait()
 
-	// Earlier releases can leave a metadata-bucket object in two pools, and its
-	// update reads it before writing it back. Do not return an older copy
-	// while a pool that may hold a newer one cannot answer.
-	if isMeta {
+	// An unavailable pool may hold a newer generation of a mutable
+	// version. Explicit, immutable user versions can still be fetched
+	// from a healthy copy. Internal metadata always needs every pool.
+	if isMeta || opts.VersionID == "" || opts.VersionID == nullVersionID {
 		for _, res := range results {
 			if res.err != nil && !isErrObjectNotFound(res.err) && !isErrVersionNotFound(res.err) &&
 				(!res.oi.DeleteMarker || !isErrMethodNotAllowed(res.err)) {
@@ -1241,14 +1376,9 @@ func (z *erasureServerPools) metaWritePool(ctx context.Context, bucket, object s
 			return -1, errs[unanswered]
 		}
 	}
-	// Each set keeps its scanner cache under one name in every pool: a move
-	// of one is not a newer revision of the others.
-	name := path.Base(object)
-	if !opts.DataMovement || name != dataUsageCacheName && name != dataUsageCacheName+".bkp" {
-		for _, p := range stale {
-			// A copy that cannot be deleted now is not newer than this write.
-			_, _ = z.serverPools[p].DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: nullVersionID, NoLock: true, NoAuditLog: true})
-		}
+	for _, p := range stale {
+		// A copy that cannot be deleted now is not newer than this write.
+		_, _ = z.serverPools[p].DeleteObject(ctx, bucket, object, ObjectOptions{VersionID: nullVersionID, NoLock: true, NoAuditLog: true})
 	}
 	// A copy that a failed delete left on offline drives returns with them.
 	// Moves, replicas and addressed versions keep their own time.
@@ -1272,14 +1402,20 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 
 	object = encodeDirObject(object)
 	if z.SinglePool() {
-		_, err := z.getPoolIdx(ctx, bucket, object, data.Size())
+		_, recovery, err := z.getWritePoolIdxWithOpts(ctx, bucket, object, data.Size(), ObjectOptions{putLookup: true})
 		if err != nil {
 			return ObjectInfo{}, err
 		}
-		return z.serverPools[0].PutObject(ctx, bucket, object, data, opts)
+		oi, err := z.serverPools[0].PutObject(ctx, bucket, object, data, opts)
+		if err == nil && recovery && !isMinioMetaBucketName(bucket) {
+			err = z.verifyRecovery(ctx, bucket, object, opts, 0, oi)
+		}
+		return oi, err
 	}
 
-	if !opts.NoLock {
+	// Data movement and metadata rewrites choose and retire copies under
+	// one write lock. Other PUTs can stage the body without holding it.
+	if !opts.NoLock && (opts.DataMovement || isMinioMetaBucketName(bucket)) {
 		lk := z.NewNSLock(bucket, object)
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
@@ -1287,44 +1423,130 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		}
 		ctx = lkctx.Context()
 		defer lk.Unlock(lkctx)
+		opts.NoLock = true
 	}
-	opts.NoLock = true
 
-	// Public write conditions compare the logical current object while the
-	// pools-layer write lock is held. The destination selected by capacity may
-	// be empty or stale, and draining pools can still hold the current object.
-	// Replica callbacks retain their existing addressed-version semantics and
-	// metadata reconciliation at the set layer.
-	if opts.CheckPrecondFn != nil && !opts.ReplicationRequest &&
-		!opts.ReplicaLockReconcile && !opts.DataMovement {
-		if err := z.checkCurrentPreconditions(ctx, bucket, object, opts); err != nil {
-			return ObjectInfo{}, err
+	// Public conditions compare the logical current object across all pools,
+	// including draining ones. Never repeat them against the selected set's
+	// local copy. Replica conditions still compare the addressed version.
+	var checkCurrent func(context.Context) error
+	if opts.CheckPrecondFn != nil && !opts.ReplicationRequest && !opts.ReplicaLockReconcile && !opts.DataMovement {
+		current := opts
+		checkCurrent = func(ctx context.Context) error {
+			return z.checkCurrentPreconditions(ctx, bucket, object, current)
 		}
-		// Do not repeat an accepted condition against the destination's copy.
 		opts.CheckPrecondFn = nil
 	}
 
-	if opts.DataMovement {
-		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, opts)
-		if err != nil {
-			return ObjectInfo{}, err
-		}
-		opts.replicaObjectInfo = resolve
-	}
-
-	var idx int
-	var err error
-	if isMinioMetaBucketName(bucket) {
-		idx, err = z.metaWritePool(ctx, bucket, object, data.Size(), &opts)
-	} else {
-		idx, err = z.getWritePoolIdx(ctx, bucket, object, data.Size(), true)
-	}
+	idx, recovery, err := z.preparePutObject(ctx, bucket, object, data.Size(), &opts, checkCurrent)
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	var held *LockContext
+	if !opts.NoLock {
+		lk := z.NewNSLock(bucket, object)
+		defer func() {
+			if held != nil {
+				lk.Unlock(*held)
+			}
+		}()
+		opts.lockPutObject = func(ctx context.Context) (context.Context, error) {
+			lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
+			if err != nil {
+				return ctx, err
+			}
+			held = &lkctx
+			// The selected pool may have stopped accepting new writes
+			// while we staged the data. Retry with a fresh allocation.
+			if z.IsSuspended(idx) || z.IsPoolRebalancing(idx) {
+				return lkctx.Context(), SlowDown{}
+			}
+			if recovery {
+				// The upload body was staged outside the lock. Recheck the
+				// recovery target before publishing any part of the repair.
+				target, stillNeeded, lookupErr := z.getWritePoolIdxWithOpts(lkctx.Context(), bucket, object, data.Size(), ObjectOptions{NoLock: true, putLookup: true})
+				if lookupErr != nil {
+					return lkctx.Context(), lookupErr
+				}
+				if !stillNeeded || target != idx {
+					return lkctx.Context(), SlowDown{}
+				}
+			}
+			if checkCurrent != nil {
+				err = checkCurrent(lkctx.Context())
+			}
+			return lkctx.Context(), err
+		}
+	}
+
+	oi, err := z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
+	if held != nil {
+		ctx = held.Context()
+	}
+	if err == nil && recovery {
+		locked := opts
+		locked.NoLock = true
+		err = z.verifyRecovery(ctx, bucket, object, locked, idx, oi)
+	}
+	if err == nil && opts.ReplicaLockReconcile && !opts.DataMovement {
+		err = z.retireReplicaCopies(ctx, bucket, object, idx, oi)
+	}
+	return oi, err
+}
+
+// A recovery PUT is complete only if the ordinary read path now selects
+// the version just written. A failed verification must never undo the write.
+func (z *erasureServerPools) verifyRecovery(ctx context.Context, bucket, object string, opts ObjectOptions, idx int, written ObjectInfo) error {
+	latest, current, err := z.getLatestObjectInfoWithIdx(ctx, bucket, object, ObjectOptions{
+		NoLock: opts.NoLock, NoAuditLog: true, Versioned: opts.Versioned, VersionSuspended: opts.VersionSuspended,
+	})
+	if err != nil || current != idx || latest.VersionID != written.VersionID || latest.ETag != written.ETag || !latest.ModTime.Equal(written.ModTime) {
+		return InsufficientReadQuorum{Bucket: bucket, Object: decodeDirObject(object), Err: errErasureReadQuorum, Type: RQInconsistentMeta}
+	}
+	return nil
+}
+
+// preparePutObject selects the destination and rejects a failed condition
+// before reading the body. Unless the caller already holds the write lock,
+// this read lock covers only the lookup. Commit must check the condition again.
+func (z *erasureServerPools) preparePutObject(ctx context.Context, bucket, object string, size int64, opts *ObjectOptions, checkCurrent func(context.Context) error) (int, bool, error) {
+	if !opts.NoLock {
+		lk := z.NewNSLock(bucket, object)
+		held, err := lk.GetRLock(ctx, globalOperationTimeout)
+		if err != nil {
+			return -1, false, err
+		}
+		defer unlockPutLookup(ctx, lk, held)
+		ctx = held.Context()
+	}
+	if checkCurrent != nil {
+		if err := checkCurrent(ctx); err != nil {
+			return -1, false, err
+		}
+	}
+	if opts.DataMovement {
+		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, *opts)
+		if err != nil {
+			return -1, false, err
+		}
+		opts.replicaObjectInfo = resolve
+		opts.ReplicaLockReconcile = true
+	}
+
+	var idx int
+	var recovery bool
+	var err error
+	if isMinioMetaBucketName(bucket) {
+		idx, err = z.metaWritePool(ctx, bucket, object, size, opts)
+	} else {
+		idx, recovery, err = z.getWritePoolIdxWithOpts(ctx, bucket, object, size, ObjectOptions{NoLock: true, putLookup: !opts.DataMovement})
+	}
+	if err != nil {
+		return -1, false, err
+	}
 
 	if opts.DataMovement && idx == opts.SrcPoolIdx {
-		return ObjectInfo{}, DataMovementOverwriteErr{
+		return -1, false, DataMovementOverwriteErr{
 			Bucket:    bucket,
 			Object:    object,
 			VersionID: opts.VersionID,
@@ -1332,20 +1554,16 @@ func (z *erasureServerPools) PutObject(ctx context.Context, bucket string, objec
 		}
 	}
 
-	if opts.ReplicaLockReconcile || opts.DataMovement {
-		opts.ReplicaLockReconcile = true
-	}
 	// Public overwrites need all pools for Object Lock. Unaddressed replica
 	// callbacks retain their set-local reads unless reconciliation is needed.
 	if opts.replicaObjectInfo == nil && (opts.ReplicaLockReconcile || !opts.ReplicationRequest) {
 		opts.replicaObjectInfo = z.replicaObjectInfo
 	}
 	opts.replicaContentGuard = z.guardReplicaContent
-	oi, err := z.serverPools[idx].PutObject(ctx, bucket, object, data, opts)
-	if err == nil && opts.ReplicaLockReconcile && !opts.DataMovement {
-		err = z.retireReplicaCopies(ctx, bucket, object, idx, oi)
+	if !opts.NoLock && opts.CheckPrecondFn != nil {
+		err = z.serverPools[idx].getHashedSet(object).checkPutObject(ctx, bucket, object, *opts, nil)
 	}
-	return oi, err
+	return idx, recovery, err
 }
 
 func (z *erasureServerPools) deletePrefix(ctx context.Context, bucket string, prefix string, objectPrefix bool) error {
@@ -1457,12 +1675,33 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		return z.deleteAllVersions(ctx, bucket, object, opts)
 	}
 
-	// A delete marker that names a version replaces that version in
-	// whichever pool holds it.
-	if opts.RefuseLockedOverwrite && opts.DeleteMarker && opts.VersionID != "" && !z.SinglePool() {
-		goi, gerr := z.replicaObjectInfo(ctx, bucket, object, ObjectOptions{VersionID: opts.VersionID, NoLock: true, NoAuditLog: true})
-		if err := refuseLockedMarkerOverwrite(ctx, bucket, object, opts.VersionID, goi, gerr); err != nil {
-			return ObjectInfo{Name: decodeDirObject(object), VersionID: opts.VersionID}, err
+	// A marker can be routed to a pool other than the one holding the
+	// named version. Conditional deletes run the retention callback in
+	// deleteObjectReconciled after the precondition has passed.
+	checkMarkerRetention := opts.EvalRetentionBypassFn != nil && opts.CheckPrecondFn == nil
+	if opts.DeleteMarker && opts.VersionID != "" && !z.SinglePool() && (opts.RefuseLockedOverwrite || checkMarkerRetention) {
+		copies, lookupErr := z.objectPoolInfos(ctx, bucket, object, ObjectOptions{
+			VersionID: opts.VersionID, Versioned: opts.Versioned, VersionSuspended: opts.VersionSuspended, NoAuditLog: true,
+		})
+		if data := dataBehindMarker(copies); len(data) > 0 {
+			copies = data
+		}
+		goi, gerr := replicaCopiesInfo(copies, lookupErr, bucket, object, opts.VersionID)
+		if opts.RefuseLockedOverwrite {
+			if err := refuseLockedMarkerOverwrite(ctx, bucket, object, opts.VersionID, goi, gerr); err != nil {
+				return ObjectInfo{Name: decodeDirObject(object), VersionID: opts.VersionID}, err
+			}
+		}
+		if checkMarkerRetention {
+			// A marker write sees an existing marker as absent at the set.
+			if goi.DeleteMarker && isErrMethodNotAllowed(gerr) {
+				gerr = toObjectErr(errFileNotFound, bucket, object)
+			}
+			if err := opts.EvalRetentionBypassFn(goi, gerr); err != nil {
+				return ObjectInfo{Name: decodeDirObject(object), VersionID: opts.VersionID}, err
+			}
+			// The destination alone cannot decide the merged retention state.
+			opts.EvalRetentionBypassFn = nil
 		}
 	}
 
@@ -1529,7 +1768,7 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		}
 		// Lookup can return before the set's purge confirmation. Check here,
 		// before any callback can change the request into a metadata update.
-		if opts.isVersionPurge() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
+		if opts.needsPurgeProof() && (isErrObjectNotFound(err) || isErrVersionNotFound(err)) {
 			if quorumErr := z.checkPurgeAbsent(ctx, bucket, object, opts.VersionID); quorumErr != nil {
 				return objInfo, quorumErr
 			}
@@ -1588,10 +1827,31 @@ func (z *erasureServerPools) DeleteObject(ctx context.Context, bucket string, ob
 		opts.CheckPrecondFn = nil
 	}
 
-	// Delete marker already present we are not going to create new delete markers.
 	if pinfo.ObjInfo.DeleteMarker && opts.VersionID == "" {
-		pinfo.ObjInfo.Name = decodeDirObject(object)
-		return pinfo.ObjInfo, nil
+		// A queued current-version expiry no longer applies to a marker.
+		// Returning success here would announce an expiry that never ran.
+		if opts.Versioned && opts.Expiration.Expire {
+			return ObjectInfo{}, errLifecycleNotApplicable
+		}
+
+		// A pending purge reads as a marker but disappears on completion.
+		// A local DELETE needs its own marker. Reuse a real one even when
+		// its creation is still pending replication.
+		objInfo = pinfo.ObjInfo
+		purging := !objInfo.VersionPurgeStatus.Empty() || objInfo.VersionPurgeStatusInternal != ""
+		if opts.Versioned && !opts.ReplicationRequest && purging {
+			// A marker older than the purging version would be missed on
+			// retries. Advancing it past the local clock could hide later PUTs.
+			opts.MTime = UTCNow()
+			if !opts.MTime.After(objInfo.ModTime) {
+				return ObjectInfo{}, SlowDown{}
+			}
+			// Evaluate replication against the latest version's tags, even
+			// when another pool holds an older version of the same key.
+			objInfo, err = z.serverPools[pinfo.Index].DeleteObject(ctx, bucket, object, opts)
+		}
+		objInfo.Name = decodeDirObject(object)
+		return objInfo, err
 	}
 
 	// Retire older copies before the newest copy for unversioned objects.
@@ -1790,7 +2050,11 @@ func (z *erasureServerPools) DeleteObjects(ctx context.Context, bucket string, o
 	// Keep marker creation after data removal, including when the same request
 	// explicitly removes a null version and creates its replacement marker.
 	batch, batchIdx := objects, []int(nil)
-	if !z.SinglePool() {
+	if z.SinglePool() {
+		if opts.Expiration.Expire {
+			batch, batchIdx = z.filterQueuedExpiries(ctx, bucket, objects, nil, dobjects, derrs)
+		}
+	} else {
 		batch = make([]ObjectToDelete, 0, len(objects))
 		batchIdx = make([]int, 0, len(objects))
 		data, dataIdx := make([]ObjectToDelete, 0, len(objects)), make([]int, 0, len(objects))
@@ -1898,7 +2162,12 @@ func (z *erasureServerPools) prepareCopyObject(ctx context.Context, srcBucket, s
 	if err := checkCopyObjArgs(ctx, dstBucket, dstObject); err != nil {
 		return copyObjectPlan{}, err
 	}
-	srcObject, dstObject = encodeDirObject(srcObject), encodeDirObject(dstObject)
+	return z.planCopyObject(ctx, srcBucket, encodeDirObject(srcObject), dstBucket, encodeDirObject(dstObject), srcInfo, srcOpts, dstOpts)
+}
+
+// planCopyObject takes validated, encoded names. The directory suffix added
+// for storage does not count toward the destination key length.
+func (z *erasureServerPools) planCopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (copyObjectPlan, error) {
 	sameObject := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 	reference := sameObject && !copyRewritesObjectData(srcInfo.metadataOnly && !srcInfo.Legacy, srcOpts, dstOpts)
 	inPlace := reference && (dstOpts.VersionID != "" && srcOpts.VersionID == dstOpts.VersionID || !dstOpts.Versioned && srcOpts.VersionID == "")
@@ -1930,7 +2199,7 @@ func (z *erasureServerPools) prepareCopyObject(ctx context.Context, srcBucket, s
 }
 
 func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string, srcInfo ObjectInfo, srcOpts, dstOpts ObjectOptions) (objInfo ObjectInfo, err error) {
-	if err := checkCopyObjArgs(ctx, srcBucket, srcObject); err != nil {
+	if err := checkGetObjArgs(ctx, srcBucket, srcObject); err != nil {
 		return ObjectInfo{}, err
 	}
 	if err := checkCopyObjArgs(ctx, dstBucket, dstObject); err != nil {
@@ -1955,8 +2224,16 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		dstOpts.NoLock = true
 	}
 
+	// Evaluate destination conditions once, under the destination lock.
+	if dstOpts.CheckPrecondFn != nil {
+		if err := z.checkCurrentPreconditions(ctx, dstBucket, dstObject, dstOpts); err != nil {
+			return ObjectInfo{}, err
+		}
+		dstOpts.CheckPrecondFn = nil
+	}
+
 	if dstOpts.copyPlan == nil {
-		plan, err := z.prepareCopyObject(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
+		plan, err := z.planCopyObject(ctx, srcBucket, srcObject, dstBucket, dstObject, srcInfo, srcOpts, dstOpts)
 		if err != nil {
 			return ObjectInfo{}, err
 		}
@@ -1970,7 +2247,7 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 			return ObjectInfo{}, err
 		}
 		stored := mergedPoolObjectInfo(copies)
-		reconcileStoredObjectLock(srcInfo.UserDefined, storedObjectLockState(stored.UserDefined))
+		dstOpts.reconcileStoredObjectLock(srcInfo.UserDefined, &stored)
 		reconcileStoredObjectTags(srcInfo.UserDefined, stored.UserTags, stored.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
 		dstOpts.replicaObjectInfo = z.replicaObjectInfo
 		idx := poolIdx
@@ -2039,22 +2316,18 @@ func (z *erasureServerPools) CopyObject(ctx context.Context, srcBucket, srcObjec
 		DataMovement:               dstOpts.DataMovement,
 		replicaObjectInfo:          dstOpts.replicaObjectInfo,
 		replicaContentGuard:        dstOpts.replicaContentGuard,
+		replicaGovernanceBypass:    dstOpts.replicaGovernanceBypass,
 	}
 
 	return z.serverPools[poolIdx].PutObject(ctx, dstBucket, dstObject, srcInfo.PutObjReader, putOpts)
 }
 
 func (z *erasureServerPools) ListObjects(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int) (ListObjectsInfo, error) {
-	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true)
+	return z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, true, "")
 }
 
 func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, continuationToken, delimiter string, maxKeys int, fetchOwner bool, startAfter string) (ListObjectsV2Info, error) {
-	marker := continuationToken
-	if marker == "" {
-		marker = startAfter
-	}
-
-	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, marker, delimiter, maxKeys, false)
+	loi, err := z.listObjectsGeneric(ctx, bucket, prefix, continuationToken, delimiter, maxKeys, false, startAfter)
 	if err != nil {
 		return ListObjectsV2Info{}, err
 	}
@@ -2072,7 +2345,7 @@ func (z *erasureServerPools) ListObjectsV2(ctx context.Context, bucket, prefix, 
 func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, prefix, marker, versionMarker, delimiter string, maxKeys int) (ListObjectVersionsInfo, error) {
 	loi := ListObjectVersionsInfo{}
 	if marker == "" && versionMarker != "" {
-		return loi, NotImplemented{}
+		return loi, InvalidArgument{Bucket: bucket, Err: errors.New("A version-id marker cannot be specified without a key marker")}
 	}
 
 	opts := listPathOptions{
@@ -2085,6 +2358,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		AskDisks:    globalAPIConfig.getListQuorum(),
 		Versioned:   true,
 	}
+	opts.parseMarker()
 	if opts.Limit > 0 && versionMarker != "" {
 		// The marker key can still have versions to return.
 		opts.markerInclusive = true
@@ -2095,7 +2369,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 	// It requests unique blocks with a specific prefix.
 	// We skip scanning the parent directory for
 	// more objects matching the prefix.
-	if isVeeamClient(ctx) && strings.HasSuffix(prefix, ".blk") {
+	if isVeeamClient(ctx) && strings.HasSuffix(prefix, ".blk") && validListBaseDir(prefix) {
 		opts.BaseDir = prefix
 		opts.Transient = true
 	}
@@ -2116,7 +2390,7 @@ func (z *erasureServerPools) ListObjectVersions(ctx context.Context, bucket, pre
 		return ListObjectVersionsInfo{}, ctx.Err()
 	}
 
-	objects := merged.fileInfoVersions(bucket, prefix, delimiter, versionMarker)
+	objects := merged.fileInfoVersions(bucket, prefix, delimiter, opts.Marker, versionMarker)
 	loi.IsTruncated = err == nil && len(objects) > 0
 	if maxKeys > 0 && len(objects) > maxKeys {
 		objects = objects[:maxKeys]
@@ -2157,7 +2431,7 @@ func clampListLimit(maxKeys int) int {
 	return maxKeys
 }
 
-func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool) (loi ListObjectsInfo, err error) {
+func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, prefix, marker, delimiter string, maxKeys int, v1 bool, startAfter string) (loi ListObjectsInfo, err error) {
 	opts := listPathOptions{
 		V1:          v1,
 		Bucket:      bucket,
@@ -2168,184 +2442,73 @@ func (z *erasureServerPools) listObjectsGeneric(ctx context.Context, bucket, pre
 		InclDeleted: false,
 		AskDisks:    globalAPIConfig.getListQuorum(),
 	}
+	// Only V1 markers and V2 continuation tokens carry cache information.
+	// StartAfter is always a literal key, even when it ends in a cache tag.
+	if marker != "" {
+		opts.parseMarker()
+	} else {
+		opts.Marker = startAfter
+	}
 	opts.setBucketMeta(ctx)
-	listFn := func(ctx context.Context, opts listPathOptions, limitTo int) (ListObjectsInfo, error) {
-		var loi ListObjectsInfo
-		merged, err := z.listPath(ctx, &opts)
-		if err != nil && err != io.EOF {
-			if !isErrBucketNotFound(err) {
-				storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
-			}
-			return loi, toObjectErr(err, bucket)
-		}
-		defer merged.truncate(0) // Release when returning
 
-		if contextCanceled(ctx) {
-			return ListObjectsInfo{}, ctx.Err()
+	// A stored parent, including a deleted S3A _SUCCESS marker, cannot
+	// establish whether a prefix has visible children. Use the same walk
+	// for directory probes and ordinary listings.
+	merged, err := z.listPath(ctx, &opts)
+	if err != nil && err != io.EOF {
+		if !isErrBucketNotFound(err) {
+			storageLogOnceIf(ctx, err, "erasure-list-objects-path-"+bucket)
 		}
-
-		// Default is recursive, if delimiter is set then list non recursive.
-		objects := merged.fileInfos(bucket, prefix, delimiter)
-		loi.IsTruncated = err == nil && len(objects) > 0
-		if limitTo > 0 && len(objects) > limitTo {
-			objects = objects[:limitTo]
-			loi.IsTruncated = true
-		}
-		for _, obj := range objects {
-			if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
-				// Only add each once.
-				// With slash delimiter we only get the directory once.
-				found := false
-				if delimiter != slashSeparator {
-					for _, p := range loi.Prefixes {
-						if found {
-							break
-						}
-						found = p == obj.Name
-					}
-				}
-				if !found {
-					loi.Prefixes = append(loi.Prefixes, obj.Name)
-				}
-			} else {
-				loi.Objects = append(loi.Objects, obj)
-			}
-		}
-		if loi.IsTruncated {
-			last := objects[len(objects)-1]
-			loi.NextMarker = last.Name
-		}
-
-		if loi.IsTruncated && merged.lastSkippedEntry > loi.NextMarker {
-			// An object hidden by ILM was found during a truncated listing. Set the next marker
-			// as the last skipped entry if it is lexically higher loi.NextMarker as an optimization
-			loi.NextMarker = merged.lastSkippedEntry
-		}
-
-		if loi.NextMarker != "" {
-			loi.NextMarker = opts.encodeMarker(loi.NextMarker)
-		}
-		return loi, nil
+		return loi, toObjectErr(err, bucket)
 	}
-	ri := logger.GetReqInfo(ctx)
-	hadoop := ri != nil && strings.Contains(ri.UserAgent, "Hadoop ") && strings.Contains(ri.UserAgent, "scala/")
-	matches := func() bool {
-		if prefix == "" {
-			return false
-		}
-		// List of standard files supported by s3a
-		// that involves a List() on a directory
-		// where directory is actually an object on
-		// namespace.
-		for _, k := range []string{
-			"_SUCCESS/",
-			".parquet/",
-			".csv/",
-			".json/",
-			".avro/",
-			".orc/",
-			".txt/",
-			// Add any other files in future
-		} {
-			if strings.HasSuffix(prefix, k) {
-				return true
-			}
-		}
-		return false
+	defer merged.truncate(0) // Release when returning
+
+	if contextCanceled(ctx) {
+		return ListObjectsInfo{}, ctx.Err()
 	}
 
-	if hadoop && delimiter == SlashSeparator && maxKeys == 2 && marker == "" {
-		// Optimization for Spark/Hadoop workload where spark sends a garbage
-		// request of this kind
-		//
-		// GET /testbucket/?list-type=2&delimiter=%2F&max-keys=2&prefix=parquet%2F_SUCCESS%2F&fetch-owner=false
-		//
-		// Here spark is expecting that the List() return empty instead, so from MinIO's point
-		// of view if we simply do a GetObjectInfo() on this prefix by treating it as an object
-		// We save a lot of calls over the network.
-		//
-		// This happens repeatedly for all objects that are created concurrently() avoiding this
-		// as a List() call is an important performance improvement.
-		//
-		// Spark based s3a committers are a  big enough use-case to have this optimization.
-		//
-		// A sample code to see the improvements is as follows, this sample code is
-		// simply a read on JSON from MinIO and write it back as "parquet".
-		//
-		// import org.apache.spark.sql.SparkSession
-		// import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
-		// object SparkJSONRead {
-		//   def main(args: Array[String]): Unit = {
-		//     val spark:SparkSession = SparkSession.builder()
-		//       .appName("SparkByExample")
-		//       .master("local[1]").getOrCreate()
-		//
-		//     spark.sparkContext.setLogLevel("ERROR")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.endpoint", "http://minio-lb:9000")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.path.style.access", "true")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.access.key", "minioadmin")
-		//     spark.sparkContext.hadoopConfiguration.set("fs.s3a.secret.key", "minioadmin")
-		//
-		//     val df = spark.read.json("s3a://testbucket/s3.json")
-		//
-		//     df.write.parquet("s3a://testbucket/parquet/")
-		//   }
-		// }
-		if matches() {
-			objInfo, err := z.GetObjectInfo(ctx, bucket, path.Dir(prefix), ObjectOptions{NoLock: true})
-			if err == nil || objInfo.IsLatest && objInfo.DeleteMarker {
-				if opts.Lifecycle != nil {
-					evt := evalActionFromLifecycle(ctx, *opts.Lifecycle, opts.Retention, opts.Replication.Config, objInfo)
-					if evt.Action.Delete() {
-						globalExpiryState.enqueueByDays(objInfo, evt, lcEventSrc_s3ListObjects)
-						if !evt.Action.DeleteRestored() {
-							// Skip entry if ILM action was DeleteVersionAction or DeleteAction
-							return loi, nil
-						}
+	// Default is recursive, if delimiter is set then list non recursive.
+	objects := merged.fileInfos(bucket, prefix, delimiter)
+	loi.IsTruncated = err == nil && len(objects) > 0
+	if maxKeys > 0 && len(objects) > maxKeys {
+		objects = objects[:maxKeys]
+		loi.IsTruncated = true
+	}
+	for _, obj := range objects {
+		if obj.IsDir && obj.ModTime.IsZero() && delimiter != "" {
+			// Only add each once.
+			// With slash delimiter we only get the directory once.
+			found := false
+			if delimiter != slashSeparator {
+				for _, p := range loi.Prefixes {
+					if found {
+						break
 					}
+					found = p == obj.Name
 				}
-				return loi, nil
 			}
-			if isErrBucketNotFound(err) {
-				return loi, err
+			if !found {
+				loi.Prefixes = append(loi.Prefixes, obj.Name)
 			}
-			if contextCanceled(ctx) {
-				return ListObjectsInfo{}, ctx.Err()
-			}
-		}
-		// Hadoop makes the max-keys=2 listing call just to find if the directory is empty or not, or in the case
-		// of an object to check for object existence. For versioned buckets, MinIO's non-recursive
-		// call will report top level prefixes in deleted state, whereas spark/hadoop interpret this as non-empty
-		// and throw a 404 exception. This is especially a problem for spark jobs overwriting the same partition
-		// repeatedly. This workaround recursively lists the top 3 entries including delete markers to reflect the
-		// correct state of the directory in the list results.
-		if strings.HasSuffix(opts.Prefix, SlashSeparator) {
-			li, err := listFn(ctx, opts, maxKeys)
-			if err != nil {
-				return loi, err
-			}
-			if len(li.Objects) == 0 {
-				prefixes := li.Prefixes[:0]
-				for _, prefix := range li.Prefixes {
-					objInfo, _ := z.GetObjectInfo(ctx, bucket, pathJoin(prefix, "_SUCCESS"), ObjectOptions{NoLock: true})
-					if objInfo.IsLatest && objInfo.DeleteMarker {
-						continue
-					}
-					prefixes = append(prefixes, prefix)
-				}
-				if len(prefixes) > 0 {
-					objInfo, _ := z.GetObjectInfo(ctx, bucket, pathJoin(opts.Prefix, "_SUCCESS"), ObjectOptions{NoLock: true})
-					if objInfo.IsLatest && objInfo.DeleteMarker {
-						return loi, nil
-					}
-				}
-				li.Prefixes = prefixes
-			}
-			return li, nil
+		} else {
+			loi.Objects = append(loi.Objects, obj)
 		}
 	}
+	if loi.IsTruncated {
+		last := objects[len(objects)-1]
+		loi.NextMarker = last.Name
+	}
 
-	return listFn(ctx, opts, maxKeys)
+	if loi.IsTruncated && merged.lastSkippedEntry > loi.NextMarker {
+		// An object hidden by ILM was found during a truncated listing. Set the next marker
+		// as the last skipped entry if it is lexically higher loi.NextMarker as an optimization
+		loi.NextMarker = merged.lastSkippedEntry
+	}
+
+	if loi.NextMarker != "" {
+		loi.NextMarker = opts.encodeMarker(loi.NextMarker)
+	}
+	return loi, nil
 }
 
 func (z *erasureServerPools) ListMultipartUploads(ctx context.Context, bucket, prefix, keyMarker, uploadIDMarker, delimiter string, maxUploads int) (ListMultipartsInfo, error) {
@@ -2401,6 +2564,16 @@ func (z *erasureServerPools) NewMultipartUpload(ctx context.Context, bucket, obj
 	if err := checkNewMultipartArgs(ctx, bucket, object); err != nil {
 		return nil, err
 	}
+
+	// Publish both the upload and its cache entry before DeleteBucket can
+	// start cleanup. Concurrent initiations share the bucket name lock.
+	nameLock := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
+	nameCtx, err := nameLock.GetRLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer nameLock.RUnlock(nameCtx)
+	ctx = nameCtx.Context()
 
 	defer func() {
 		if err == nil && mp != nil {
@@ -2497,8 +2670,10 @@ func (z *erasureServerPools) PutObjectPart(ctx context.Context, bucket, object, 
 		return PartInfo{}, err
 	}
 
+	// Create a fresh lock only when a pool is ready to commit the part.
+	opts.newUploadIDLock = z.uploadIDNSLock
 	if z.SinglePool() {
-		_, err := z.getPoolIdx(ctx, bucket, object, data.Size())
+		_, err := z.getWritePoolIdx(ctx, bucket, object, data.Size(), false)
 		if err != nil {
 			return PartInfo{}, err
 		}
@@ -2756,6 +2931,11 @@ func (z *erasureServerPools) CompleteMultipartUpload(ctx context.Context, bucket
 
 // GetBucketInfo - returns bucket info from one of the erasure coded serverPools.
 func (z *erasureServerPools) GetBucketInfo(ctx context.Context, bucket string, opts BucketOptions) (bucketInfo BucketInfo, err error) {
+	// Lookups also serve legacy bucket names and internal metadata volumes.
+	if !isMinioMetaBucketName(bucket) && s3utils.CheckValidBucketName(bucket) != nil {
+		return bucketInfo, BucketNameInvalid{Bucket: bucket}
+	}
+
 	bucketInfo, err = z.s3Peer.GetBucketInfo(ctx, bucket, opts)
 	if err != nil {
 		return bucketInfo, toObjectErr(err, bucket)
@@ -2781,6 +2961,38 @@ func (z *erasureServerPools) ClearUploadID(uploadID string) error {
 	return nil
 }
 
+func (z *erasureServerPools) clearBucketUploadIDs(bucket string) {
+	z.mpCache.Range(func(id string, mp MultipartInfo) bool {
+		if mp.Bucket == bucket {
+			z.mpCache.Delete(id)
+		}
+		return true
+	})
+}
+
+// Use the name lock's lease to finish after a disconnect, but stop on
+// lock loss. The nested metadata lock has its own lease.
+func (z *erasureServerPools) deleteBucketUploads(ctx context.Context, bucket string) {
+	if lease, ok := ctx.Value(writeLockLeaseKey{}).(context.Context); ok {
+		ctx = lease
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	z.clearBucketUploadIDs(bucket)
+	globalNotificationSys.DeleteBucketUploadIDs(ctx, bucket)
+	for _, pool := range z.serverPools {
+		for _, set := range pool.sets {
+			if ctx.Err() != nil {
+				return
+			}
+			set.deleteBucketUploads(ctx, bucket)
+		}
+	}
+}
+
 // DeleteBucket - deletes a bucket on all serverPools simultaneously,
 // even if one of the serverPools fail to delete buckets, we proceed to
 // undo a successful operation.
@@ -2795,7 +3007,7 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 	}
 
 	if !opts.NoLock {
-		// Lock the bucket name before creating.
+		// Exclude bucket creation and upload initiation through cleanup.
 		lk := z.NewNSLock(minioMetaTmpBucket, bucket+".lck")
 		lkctx, err := lk.GetLock(ctx, globalOperationTimeout)
 		if err != nil {
@@ -2829,9 +3041,12 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 			}
 		}
 
-		// Always pass force to the lower level
-		opts.Force = true
+		// A site delete must use rmdir, even if Walk saw an empty bucket.
+		// Object writers do not take the bucket name lock.
+		opts.Force = opts.srDelete == nil
 	}
+
+	nameCtx := ctx
 
 	// Take the metadata writer lock before deleting anything. Failure or
 	// cancellation must leave both the bucket and its metadata intact.
@@ -2841,11 +3056,28 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 	}
 	defer unlock()
 
+	if d := opts.srDelete; d != nil {
+		// Read again under metadata.lock. A failed write here must leave
+		// the bucket intact. This record alone never schedules a deletion.
+		meta, err := readBucketMetadata(ctx, z, bucket)
+		if err != nil || meta.Name != bucket || !meta.Created.Equal(d.TargetCreatedAt) {
+			return errSRBucketConflict
+		}
+		if err := d.save(ctx, z, bucket); err != nil {
+			return err
+		}
+	}
 	err = z.s3Peer.DeleteBucket(ctx, bucket, opts)
-	if err == nil || isErrBucketNotFound(err) {
-		// If site replication is configured, hold on to deleted bucket state until sites sync
-		if opts.SRDeleteOp == MarkDelete {
-			z.s3Peer.MakeBucket(context.Background(), pathJoin(minioMetaBucket, bucketMetaPrefix, deletedBucketsPrefix, bucket), MakeBucketOptions{})
+	if err == nil && opts.srDelete != nil && !opts.Force {
+		// A peer may have reduced a minority ENOTEMPTY to quorum success.
+		// Keep the metadata and restore empty directories in that case.
+		if absent, checkErr := srVolumesAbsent(context.WithoutCancel(ctx), z, bucket); !absent || checkErr != nil {
+			rollbackErr := z.s3Peer.MakeBucket(context.WithoutCancel(ctx), bucket, MakeBucketOptions{ForceCreate: true})
+			replLogIf(ctx, rollbackErr)
+			if checkErr != nil {
+				return checkErr
+			}
+			return BucketNotEmpty{Bucket: bucket}
 		}
 	}
 
@@ -2853,6 +3085,7 @@ func (z *erasureServerPools) DeleteBucket(ctx context.Context, bucket string, op
 		// Finish cleanup after a committed delete even if the client disconnects.
 		// Both the bucket-name and metadata locks remain held until return.
 		z.deleteAll(context.WithoutCancel(ctx), minioMetaBucket, pathJoin(bucketMetaPrefix, bucket))
+		z.deleteBucketUploads(nameCtx, bucket)
 	}
 
 	return toObjectErr(err, bucket)
@@ -2961,6 +3194,29 @@ func (z *erasureServerPools) HealFormat(ctx context.Context, dryRun bool) (madmi
 }
 
 func (z *erasureServerPools) HealBucket(ctx context.Context, bucket string, opts madmin.HealOpts) (madmin.HealResultItem, error) {
+	// Keep the bucket name locked from peer lookup through repair, since
+	// peers can choose to recreate or remove volumes even without an
+	// explicit Recreate. NoLock applies only to object healing.
+	if !opts.DryRun && !isMinioMetaBucketName(bucket) {
+		locked, unlock, err := lockBucketName(ctx, z, bucket)
+		if err != nil {
+			return madmin.HealResultItem{}, err
+		}
+		defer unlock()
+		ctx = locked
+
+		// The startup list can predate a completed delete. Only recreate
+		// missing volumes if at least one still exists.
+		if opts.Recreate {
+			partial, err := z.checkBucketVolumes(ctx, bucket)
+			if _, exists := err.(BucketExists); !partial && !exists {
+				if err == nil {
+					err = BucketNotFound{Bucket: bucket}
+				}
+				return madmin.HealResultItem{}, err
+			}
+		}
+	}
 	// .metadata.bin healing is not needed here, it is automatically healed via read() call.
 	return z.s3Peer.HealBucket(ctx, bucket, opts)
 }
@@ -3555,6 +3811,10 @@ func (z *erasureServerPools) Health(ctx context.Context, opts HealthOptions) Hea
 
 // PutObjectMetadata - replace or add tags to an existing object
 func (z *erasureServerPools) PutObjectMetadata(ctx context.Context, bucket, object string, opts ObjectOptions) (ObjectInfo, error) {
+	if err := checkGetObjArgs(ctx, bucket, object); err != nil {
+		return ObjectInfo{}, err
+	}
+
 	object = encodeDirObject(object)
 	if z.SinglePool() {
 		return z.serverPools[0].PutObjectMetadata(ctx, bucket, object, opts)
@@ -3576,6 +3836,10 @@ func (z *erasureServerPools) PutObjectMetadata(ctx context.Context, bucket, obje
 
 // PutObjectTags - replace or add tags to an existing object
 func (z *erasureServerPools) PutObjectTags(ctx context.Context, bucket, object string, tags string, opts ObjectOptions) (ObjectInfo, error) {
+	if err := checkGetObjArgs(ctx, bucket, object); err != nil {
+		return ObjectInfo{}, err
+	}
+
 	object = encodeDirObject(object)
 	if z.SinglePool() {
 		return z.serverPools[0].PutObjectTags(ctx, bucket, object, tags, opts)
@@ -3596,6 +3860,15 @@ func (z *erasureServerPools) PutObjectTags(ctx context.Context, bucket, object s
 	if err != nil {
 		return ObjectInfo{}, err
 	}
+	// Check the logical tag revision once, before updating any of its copies.
+	if opts.EvalMetadataFn != nil {
+		current := mergedPoolObjectInfo(copies)
+		if _, err := opts.EvalMetadataFn(&current, nil); err != nil {
+			return ObjectInfo{}, err
+		}
+		opts.EvalMetadataFn = nil
+	}
+
 	// Ordinary reads and replication can return any owning pool. Persist one
 	// revision beyond all copies, so the returned value and every pool agree.
 	if stamp := opts.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp]; stamp != "" {
@@ -3630,6 +3903,10 @@ func (z *erasureServerPools) DeleteObjectTags(ctx context.Context, bucket, objec
 
 // GetObjectTags - get object tags from an existing object
 func (z *erasureServerPools) GetObjectTags(ctx context.Context, bucket, object string, opts ObjectOptions) (*tags.Tags, error) {
+	if err := checkGetObjArgs(ctx, bucket, object); err != nil {
+		return nil, err
+	}
+
 	object = encodeDirObject(object)
 	if z.SinglePool() {
 		return z.serverPools[0].GetObjectTags(ctx, bucket, object, opts)
@@ -3733,9 +4010,34 @@ func (z *erasureServerPools) DecomTieredObject(ctx context.Context, bucket, obje
 		opts.NoLock = true
 	}
 	if opts.DataMovement {
-		if _, err := z.checkDataMovementCopies(ctx, bucket, object, opts); err != nil {
+		resolve, err := z.checkDataMovementCopies(ctx, bucket, object, opts)
+		if err != nil {
 			return err
 		}
+
+		// The walk predates the write lock. Read the addressed source version
+		// again for its raw metadata, which ObjectInfo only exposes in part.
+		readOpts := ObjectOptions{VersionID: normalizeVersionID(opts.VersionID), NoLock: true}
+		set := z.serverPools[opts.SrcPoolIdx].getHashedSet(object)
+		src, _, _, err := set.getObjectFileInfo(ctx, bucket, object, readOpts, false)
+		if err != nil {
+			return err
+		}
+		if !src.ModTime.Equal(opts.MTime) || !src.IsRemote() {
+			// A restored version needs a fresh walk to move its local data.
+			return PreConditionFailed{}
+		}
+
+		// An interrupted move may have left another copy with newer revisions.
+		stored, err := resolve(ctx, bucket, object, readOpts)
+		if err != nil {
+			return err
+		}
+		fi = src
+		fi.Metadata = cloneMSS(src.Metadata)
+		opts.reconcileStoredObjectLock(fi.Metadata, &stored)
+		reconcileStoredObjectTags(fi.Metadata, stored.UserTags, stored.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp])
+		opts.UserDefined = fi.Metadata
 	}
 	idx, err := z.getPoolIdxNoLock(ctx, bucket, object, fi.Size)
 	if err != nil {

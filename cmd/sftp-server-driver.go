@@ -33,7 +33,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
-	xioutil "github.com/minio/minio/internal/ioutil"
+	"github.com/minio/minio/internal/handlers"
 	"github.com/pgsty/silo-pkg/v3/mimedb"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -111,8 +111,12 @@ type forwardForTransport struct {
 }
 
 func (f forwardForTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	r.Header.Set("X-Forwarded-For", f.fwd)
-	return f.tr.RoundTrip(r)
+	// Keep the local headers on this round trip and share the upload trailers.
+	req := r.WithContext(r.Context())
+	req.Header = r.Header.Clone()
+	req.Header.Set("X-Forwarded-For", f.fwd)
+	handlers.SetLocalSourceIP(req, f.fwd)
+	return f.tr.RoundTrip(req)
 }
 
 func (f *sftpDriver) getMinIOClient() (*minio.Client, error) {
@@ -197,7 +201,11 @@ func (w *writerAt) Close() (err error) {
 		delete(w.buffer, i)
 	}
 	w.wg.Wait()
-	return err
+	if err != nil {
+		return err
+	}
+	// The backend can reject the upload after consuming the entire stream.
+	return w.uploadErr
 }
 
 type writerAt struct {
@@ -207,6 +215,7 @@ type writerAt struct {
 	buffer map[int64][]byte
 	err    error
 
+	uploadErr  error // Written by the upload goroutine before wg.Done.
 	nextOffset int64
 	m          sync.Mutex
 }
@@ -218,31 +227,31 @@ func (w *writerAt) WriteAt(b []byte, offset int64) (n int, err error) {
 	if w.nextOffset == offset {
 		n, err = w.w.Write(b)
 		w.nextOffset += int64(n)
+		if err != nil {
+			return n, err
+		}
 	} else {
 		if offset > w.nextOffset+ftpMaxWriteOffset {
 			return 0, fmt.Errorf("write offset %d is too far ahead of next offset %d", offset, w.nextOffset)
 		}
 		w.buffer[offset] = make([]byte, len(b))
 		copy(w.buffer[offset], b)
-		n = len(b)
+		return len(b), nil
 	}
 
-again:
-	nextOut, ok := w.buffer[w.nextOffset]
-	if ok {
-		n, err = w.w.Write(nextOut)
+	// A queued write was already acknowledged. Count only bytes from b.
+	for {
+		nextOut, ok := w.buffer[w.nextOffset]
+		if !ok {
+			return n, nil
+		}
+		written, err := w.w.Write(nextOut)
 		delete(w.buffer, w.nextOffset)
-		w.nextOffset += int64(n)
-		if n != len(nextOut) {
-			return 0, fmt.Errorf("expected write size %d but wrote %d bytes", len(nextOut), n)
-		}
+		w.nextOffset += int64(written)
 		if err != nil {
-			return 0, err
+			return n, err
 		}
-		goto again
 	}
-
-	return len(b), nil
 }
 
 func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
@@ -292,6 +301,7 @@ func (f *sftpDriver) Filewrite(r *sftp.Request) (w io.WriterAt, err error) {
 			DisableContentSha256: true,
 			Checksum:             minio.ChecksumFullObjectCRC32C,
 		})
+		wa.uploadErr = err
 		stopFn(oi.Size, err)
 		pr.CloseWithError(err)
 		wa.wg.Done()
@@ -318,38 +328,7 @@ func (f *sftpDriver) Filecmd(r *sftp.Request) (err error) {
 			return errors.New("deleting all buckets not allowed")
 		}
 
-		cctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		if prefix == "" {
-			// if all objects are not deleted yet this call may fail.
-			return clnt.RemoveBucket(cctx, bucket)
-		}
-
-		objectsCh := make(chan minio.ObjectInfo)
-
-		// Send object names that are needed to be removed to objectsCh
-		go func() {
-			defer xioutil.SafeClose(objectsCh)
-			opts := minio.ListObjectsOptions{
-				Prefix:    prefix,
-				Recursive: true,
-			}
-			for object := range clnt.ListObjects(cctx, bucket, opts) {
-				if object.Err != nil {
-					return
-				}
-				objectsCh <- object
-			}
-		}()
-
-		// Call RemoveObjects API
-		for err := range clnt.RemoveObjects(context.Background(), bucket, objectsCh, minio.RemoveObjectsOptions{}) {
-			if err.Err != nil {
-				return err.Err
-			}
-		}
-		return err
+		return removeFTPDirectory(clnt, bucket, prefix)
 
 	case "Remove":
 		bucket, object := path2BucketObject(r.Filepath)

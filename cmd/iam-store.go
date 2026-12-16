@@ -137,6 +137,11 @@ func getGroupInfoPath(group string) string {
 	return pathJoin(iamConfigGroupsPrefix, group, iamGroupMembersFile)
 }
 
+// Only the name preserved by storage can become a group cache key.
+func isStoredGroupName(group string) bool {
+	return getGroupInfoPath(group) == iamConfigGroupsPrefix+group+SlashSeparator+iamGroupMembersFile
+}
+
 func getPolicyDocPath(name string) string {
 	return pathJoin(iamConfigPoliciesPrefix, name, iamPolicyFile)
 }
@@ -167,6 +172,25 @@ type UserIdentity struct {
 
 func newUserIdentity(cred auth.Credentials) UserIdentity {
 	return UserIdentity{Version: 1, Credentials: cred, UpdatedAt: UTCNow()}
+}
+
+// isCanonicalIAMAccessKey reports whether pathJoin preserves the supplied
+// key within an identity prefix. Check before any lookup or expiry cleanup.
+func isCanonicalIAMAccessKey(key string) bool {
+	rooted := SlashSeparator + key
+	return key != "" && path.Clean(rooted) == rooted
+}
+
+// bindAccessKey requires an exact match. Legacy records may omit the key,
+// in which case only a canonical name can supply it.
+func (u *UserIdentity) bindAccessKey(key string) bool {
+	if !isCanonicalIAMAccessKey(key) {
+		return false
+	}
+	if u.Credentials.AccessKey == "" {
+		u.Credentials.AccessKey = key
+	}
+	return u.Credentials.AccessKey == key
 }
 
 // GroupInfo contains info about a group
@@ -299,7 +323,7 @@ type iamCache struct {
 	// map of policy names to policy definitions
 	iamPolicyDocsMap map[string]PolicyDoc
 
-	// map of regular username to credentials
+	// map of regular users and service accounts by access key
 	iamUsersMap map[string]UserIdentity
 	// map of regular username to policy names
 	iamUserPolicyMap *xsync.MapOf[string, MappedPolicy]
@@ -329,6 +353,17 @@ func newIamCache() *iamCache {
 		iamUserGroupMemberships: map[string]set.StringSet{},
 		iamGroupPolicyMap:       xsync.NewMapOf[string, MappedPolicy](),
 	}
+}
+
+// cachedRegularUser looks up a user or the local parent of a derived
+// credential. A service account sharing a virtual parent's name has its
+// own status, groups and revocation history.
+func (c *iamCache) cachedRegularUser(name string) (UserIdentity, bool) {
+	u, ok := c.iamUsersMap[name]
+	if ok && u.Credentials.IsServiceAccount() {
+		return UserIdentity{}, false
+	}
+	return u, ok
 }
 
 // buildUserGroupMemberships - builds the memberships map. IMPORTANT:
@@ -443,6 +478,27 @@ func (c *iamCache) policyDBGetGroups(store iamMappingLoader, userPolicyPresent b
 	return policies, err
 }
 
+// readGroupInfo gives the storage loader a private destination. A policy
+// lookup may hold only the read lock on the shared group map.
+func readGroupInfo(ctx context.Context, store iamMappingLoader, name string) (GroupInfo, error) {
+	groups := make(map[string]GroupInfo, 1)
+	if err := store.loadGroup(ctx, name, groups); err != nil {
+		return GroupInfo{}, err
+	}
+	gi, ok := groups[name]
+	if !ok {
+		return GroupInfo{}, errNoSuchGroup
+	}
+	return gi, nil
+}
+
+func (c *iamCache) lookupGroup(store iamMappingLoader, name string) (GroupInfo, error) {
+	if gi, ok := c.iamGroupsMap[name]; ok {
+		return gi, nil
+	}
+	return readGroupInfo(context.Background(), store, name)
+}
+
 // policyDBGet - lower-level helper; does not take locks.
 //
 // If a group is passed, it returns policies associated with the group.
@@ -457,15 +513,9 @@ func (c *iamCache) policyDBGetGroups(store iamMappingLoader, userPolicyPresent b
 func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool, policyPresent bool) ([]string, time.Time, error) {
 	if isGroup {
 		if store.getUsersSysType() == MinIOUsersSysType {
-			g, ok := c.iamGroupsMap[name]
-			if !ok {
-				if err := store.loadGroup(context.Background(), name, c.iamGroupsMap); err != nil {
-					return nil, time.Time{}, err
-				}
-				g, ok = c.iamGroupsMap[name]
-				if !ok {
-					return nil, time.Time{}, errNoSuchGroup
-				}
+			g, err := c.lookupGroup(store, name)
+			if err != nil {
+				return nil, time.Time{}, err
 			}
 
 			// Group is disabled, so we return no policy - this
@@ -510,27 +560,20 @@ func (c *iamCache) policyDBGet(store iamMappingLoader, name string, isGroup bool
 		policies = set.CreateStringSet(mp.toSlice()...)
 		updatedAt = mp.UpdatedAt
 	} else {
-		// When looking for a user's policies, we also check if the user
-		// and the groups they are member of are enabled.
-		u, ok := c.iamUsersMap[name]
-		if ok {
-			if !u.Credentials.IsValid() {
-				return nil, time.Time{}, nil
-			}
+		u, regular := c.cachedRegularUser(name)
+		if regular && !u.Credentials.IsValid() {
+			return nil, time.Time{}, nil
 		}
 
-		// For internal IDP regular/service account user accounts, the policy
-		// mapping is iamUserPolicyMap. For STS accounts, the parent user would be
-		// passed here and we lookup the mapping in iamSTSPolicyMap.
 		mp, ok := c.cachedMappedPolicy(name, regUser, false)
 		if !ok {
 			if err := store.loadMappedPolicy(context.TODO(), name, regUser, false, c.iamUserPolicyMap); err != nil && !errors.Is(err, errNoSuchPolicy) {
 				return nil, time.Time{}, err
 			}
 			mp, ok = c.cachedMappedPolicy(name, regUser, false)
-			if !ok {
-				// Since user "name" could be a parent user of an STS account, we look up
-				// mappings for those too.
+			// Only virtual parents use STS mappings. A regular user
+			// without a direct mapping can still have group policies.
+			if !ok && !regular {
 				mp, ok = c.cachedMappedPolicy(name, stsUser, false)
 				if !ok {
 					// Attempt to load parent user mapping for STS accounts
@@ -1007,14 +1050,17 @@ func removeMembersFromGroup(ctx context.Context, store *IAMStoreSys, cache *iamC
 	}
 	cache.iamGroupsMap[group] = gi
 
-	// update user-group membership map
-	for _, member := range members {
-		gset := cache.iamUserGroupMemberships[member]
-		if gset == nil {
-			continue
+	if _, replicated := iamReplicationTime(ctx); replicated && !updateCacheOnly {
+		// The locked merge can retain newer grants, including ones this
+		// node has not cached yet. Publish the committed memberships.
+		cache.removeGroupFromMembershipsMap(group)
+		cache.updateGroupMembershipsMap(group, &gi)
+	} else {
+		for _, member := range members {
+			if groups := cache.iamUserGroupMemberships[member]; groups != nil {
+				groups.Remove(group)
+			}
 		}
-		gset.Remove(group)
-		cache.iamUserGroupMemberships[member] = gset
 	}
 
 	cache.updatedAt = time.Now()
@@ -1031,7 +1077,9 @@ func (store *IAMStoreSys) RemoveUsersFromGroup(ctx context.Context, group string
 	defer store.unlock()
 
 	_, replicated := iamReplicationTime(ctx)
-	if len(members) != 0 {
+	// For peer removals the locked merge checks each grant instead of
+	// comparing the event time with the whole group's revision.
+	if len(members) != 0 && !replicated {
 		if err := store.checkIAMRevision(ctx, getGroupInfoPath(group), false); err != nil {
 			return updatedAt, err
 		}
@@ -1120,9 +1168,49 @@ func (store *IAMStoreSys) SetGroupStatus(ctx context.Context, group string, enab
 	return gi.UpdatedAt, nil
 }
 
+// cacheGroupOnMiss keeps a stored group available for subsequent updates
+// when a notification was missed. A failed read never takes the writer lock.
+func (store *IAMStoreSys) cacheGroupOnMiss(group string, observed time.Time) error {
+	ctx := context.Background()
+	gi, err := readGroupInfo(ctx, store, group)
+	if err != nil {
+		return err
+	}
+
+	cache := store.lock()
+	defer store.unlock()
+	if _, ok := cache.iamGroupsMap[group]; ok {
+		return nil
+	}
+	if !cache.updatedAt.Equal(observed) {
+		// A cache update could have removed the group during the read.
+		// Serialize the retry with writers while allowing cached reads.
+		err = store.withIAMStorage(ctx, func(ctx context.Context) error {
+			gi, err = readGroupInfo(ctx, store, group)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	cache.iamGroupsMap[group] = gi
+	cache.updatedAt = time.Now()
+	return nil
+}
+
 // GetGroupDescription - builds up group description
 func (store *IAMStoreSys) GetGroupDescription(group string) (gd madmin.GroupDesc, err error) {
 	cache := store.rlock()
+	if store.getUsersSysType() == MinIOUsersSysType {
+		if _, ok := cache.iamGroupsMap[group]; !ok && isStoredGroupName(group) {
+			observed := cache.updatedAt
+			store.runlock()
+			if err := store.cacheGroupOnMiss(group, observed); err != nil {
+				return gd, err
+			}
+			cache = store.rlock()
+		}
+	}
 	defer store.runlock()
 
 	ps, updatedAt, err := cache.policyDBGet(store, group, true, false)
@@ -1140,9 +1228,9 @@ func (store *IAMStoreSys) GetGroupDescription(group string) (gd madmin.GroupDesc
 		}, nil
 	}
 
-	gi, ok := cache.iamGroupsMap[group]
-	if !ok {
-		return gd, errNoSuchGroup
+	gi, err := cache.lookupGroup(store, group)
+	if err != nil {
+		return gd, err
 	}
 
 	return madmin.GroupDesc{
@@ -1249,7 +1337,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 	cache := store.lock()
 	defer store.unlock()
 
-	// Load existing policy mapping
+	// Only effective mappings can contribute to the updated policy set.
 	var mp MappedPolicy
 	if !isGroup {
 		if userType == stsUser {
@@ -1260,7 +1348,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 
 			mp, _ = stsMap.Load(name)
 		} else {
-			mp, _ = cache.iamUserPolicyMap.Load(name)
+			mp, _ = cache.cachedMappedPolicy(name, userType, false)
 		}
 	} else {
 		if store.getUsersSysType() == MinIOUsersSysType {
@@ -1275,7 +1363,7 @@ func (store *IAMStoreSys) PolicyDBUpdate(ctx context.Context, name string, isGro
 				return updatedAt, addedOrRemoved, effectivePolicies, err
 			}
 		}
-		mp, _ = cache.iamGroupPolicyMap.Load(name)
+		mp, _ = cache.cachedMappedPolicy(name, userType, true)
 	}
 
 	// Compute net policy change effect and updated policy mapping
@@ -1431,7 +1519,8 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 			return nil
 		}
 
-		// update user policy map
+		// Cleanup gives the remaining policies a fresh timestamp. Skip mappings
+		// that are already outside the committed revision boundary.
 		cache.iamUserPolicyMap.Range(func(u string, mp MappedPolicy) bool {
 			pset := mp.policySet()
 			if !pset.Contains(policy) {
@@ -1446,6 +1535,9 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 					return true
 				}
 			}
+			if !cache.revisions.mappingAllowed(getMappedPolicyPath(u, regUser, false), mp) {
+				return true
+			}
 			pset.Remove(policy)
 			cache.iamUserPolicyMap.Store(u, newMappedPolicy(strings.Join(pset.ToSlice(), ",")))
 			return true
@@ -1455,6 +1547,9 @@ func (store *IAMStoreSys) PolicyNotificationHandler(ctx context.Context, policy 
 		cache.iamGroupPolicyMap.Range(func(g string, mp MappedPolicy) bool {
 			pset := mp.policySet()
 			if !pset.Contains(policy) {
+				return true
+			}
+			if !cache.revisions.mappingAllowed(getMappedPolicyPath(g, regUser, true), mp) {
 				return true
 			}
 			pset.Remove(policy)
@@ -2117,13 +2212,12 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 	}
 	if retained {
 		cache.iamUsersMap[accessKey] = identity
+		cache.updatedAt = time.Now()
+		if store.group != nil {
+			store.group.Forget(accessKey)
+		}
 	} else {
-		delete(cache.iamUsersMap, accessKey)
-		delete(cache.iamSTSAccountsMap, accessKey)
-	}
-	cache.updatedAt = time.Now()
-	if store.group != nil {
-		store.group.Forget(accessKey)
+		store.forgetCachedIdentity(cache, accessKey, userType)
 	}
 	boundary := identity.RevokedBefore
 	if boundary.IsZero() {
@@ -2139,9 +2233,15 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 	}
 	var cleanupErrors []error
 	if userType == regUser {
+		peer := iamReplicationMetaOf(ctx).peerCredential
 		for _, users := range []map[string]UserIdentity{cache.iamUsersMap, cache.iamSTSAccountsMap} {
 			for key, child := range users {
 				if child.Credentials.ParentUser != accessKey || iamCredentialSurvivesRevocation(child.Credentials, boundary) {
+					continue
+				}
+				// Membership manages the replicator separately. The parent's
+				// revocation still governs whether this credential is usable.
+				if peer && isSiteLocalIAMKey(key) {
 					continue
 				}
 				delete(users, key)
@@ -2155,7 +2255,10 @@ func (store *IAMStoreSys) DeleteUser(ctx context.Context, accessKey string, user
 				}
 				if child.Credentials.IsServiceAccount() {
 					childCtx, _ := iamChildDeletionContext(cleanupCtx, child)
-					if err := store.deleteUserIdentity(childCtx, key, svcUser); err != nil && !errors.Is(err, errIAMStaleUpdate) {
+					// A site-local account found in place of the cached child
+					// is outside this revocation. The parent change still stands.
+					err := store.deleteUserIdentity(childCtx, key, svcUser)
+					if err != nil && !errors.Is(err, errIAMStaleUpdate) && !errors.Is(err, errIAMLocalCredential) {
 						cleanupErrors = append(cleanupErrors, err)
 					}
 				}
@@ -2341,59 +2444,70 @@ type ParentUserInfo struct {
 	roleArns      set.StringSet
 }
 
-// GetAllParentUsers - returns all distinct "parent-users" associated with STS
-// or service credentials, mapped to all distinct roleARNs associated with the
-// parent user. The dummy role ARN is associated with parent users from
-// policy-claim based OpenID providers. The root credential as a parent
-// user is not included in the result.
+// GetAllParentUsers returns the non-root parents of service accounts and
+// LDAP or OpenID STS credentials, with all their distinct role ARNs.
+// Claim-based OpenID providers use the dummy role ARN.
 func (store *IAMStoreSys) GetAllParentUsers() map[string]ParentUserInfo {
 	cache := store.rlock()
 	defer store.runlock()
 
-	return store.getParentUsers(cache)
+	return store.getParentUsers(cache, false)
+}
+
+func (store *IAMStoreSys) getOpenIDParentUsers() map[string]ParentUserInfo {
+	cache := store.rlock()
+	defer store.runlock()
+
+	return store.getParentUsers(cache, true)
 }
 
 // assumes store is locked by caller.
-func (store *IAMStoreSys) getParentUsers(cache *iamCache) map[string]ParentUserInfo {
+func (store *IAMStoreSys) getParentUsers(cache *iamCache, openIDOnly bool) map[string]ParentUserInfo {
 	res := map[string]ParentUserInfo{}
-	for _, ui := range cache.iamUsersMap {
-		cred := ui.Credentials
-		// Only consider service account or STS credentials with
-		// non-empty session tokens.
-		if (!cred.IsServiceAccount() && !cred.IsTemp()) ||
-			cred.SessionToken == "" {
+	for _, cred := range store.getSTSAndServiceAccounts(cache) {
+		if cred.SessionToken == "" || cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
 			continue
 		}
 
-		var (
-			err    error
-			claims *jwt.MapClaims
-		)
-
-		if cred.IsServiceAccount() {
-			claims, err = getClaimsFromTokenWithSecret(cred.SessionToken, cred.SecretKey)
-		} else if cred.IsTemp() {
-			var secretKey string
+		serviceAccount := cred.IsServiceAccount()
+		secretKey := cred.SecretKey
+		if !serviceAccount {
+			if !cred.IsTemp() {
+				continue
+			}
+			var err error
 			secretKey, err = getTokenSigningKey()
 			if err != nil {
 				continue
 			}
-			claims, err = getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 		}
-
+		claims, err := getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 		if err != nil {
 			continue
 		}
-		if cred.ParentUser == "" || cred.ParentUser == globalActiveCred.AccessKey {
+		// AssumeRole, certificate and custom-token sessions name their own
+		// parent. Service accounts carry this claim even for external users.
+		if parent, ok := claims.Lookup(parentClaim); !serviceAccount && ok && parent == cred.ParentUser {
 			continue
 		}
 
-		subClaimValue := cred.ParentUser
-		if v, ok := claims.Lookup(subClaim); ok {
-			subClaimValue = v
-		}
-		if v, ok := claims.Lookup(ldapActualUser); ok {
-			subClaimValue = v
+		subClaimValue, hasSubject := claims.Lookup(subClaim)
+		if openIDOnly {
+			// Bind each verified subject to its STS parent before combining
+			// roles. Other providers can also issue a subject and issuer.
+			issuer, _ := claims.Lookup(issClaim)
+			if subClaimValue == "" || cred.ParentUser != openIDParentUser(subClaimValue, issuer) {
+				continue
+			}
+			// As in policy resolution, a regular parent takes precedence
+			// over a virtual parent of the same name in older stores.
+			if _, local := cache.cachedRegularUser(cred.ParentUser); local {
+				continue
+			}
+		} else if dn, ok := claims.Lookup(ldapActualUser); ok {
+			subClaimValue = dn
+		} else if !hasSubject {
+			subClaimValue = cred.ParentUser
 		}
 
 		roleArn := openid.DummyRoleARN.String()
@@ -2439,7 +2553,7 @@ func (store *IAMStoreSys) GetAllSTSUserMappings(userPredicate func(string) bool)
 		return true
 	})
 
-	for user := range store.getParentUsers(cache) {
+	for user := range store.getParentUsers(cache, false) {
 		if _, ok := stsMap[user]; !ok {
 			if userPredicate != nil && !userPredicate(user) {
 				continue
@@ -2767,6 +2881,10 @@ func (store *IAMStoreSys) SetUserStatus(ctx context.Context, accessKey string, s
 
 // AddServiceAccount - add a new service account
 func (store *IAMStoreSys) AddServiceAccount(ctx context.Context, cred auth.Credentials) (updatedAt time.Time, err error) {
+	if !isCanonicalIAMAccessKey(cred.AccessKey) {
+		return updatedAt, errInvalidArgument
+	}
+
 	cache := store.lock()
 	defer store.unlock()
 
@@ -3025,6 +3143,10 @@ func (store *IAMStoreSys) ListAccessKeys(ctx context.Context) ([]auth.Credential
 
 // AddUser - adds/updates long term user account to storage.
 func (store *IAMStoreSys) AddUser(ctx context.Context, accessKey string, ureq madmin.AddOrUpdateUserReq) (updatedAt time.Time, err error) {
+	if !isCanonicalIAMAccessKey(accessKey) {
+		return updatedAt, errInvalidArgument
+	}
+
 	cache := store.lock()
 	defer store.unlock()
 

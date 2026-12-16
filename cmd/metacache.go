@@ -21,7 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -92,9 +93,11 @@ func (m *metacache) worthKeeping() bool {
 		// Keep for 15 minutes after we last saw the client.
 		// Since the cache is finished keeping it a bit longer doesn't hurt us.
 		return false
-	case cache.status == scanStateError || cache.status == scanStateNone:
-		// Remove failed listings after 5 minutes.
-		return time.Since(cache.lastUpdate) > 5*time.Minute
+	case cache.status == scanStateNone:
+		return false
+	case cache.status == scanStateError:
+		// Keep a completed failure briefly so waiting clients can see it.
+		return cache.finished() && time.Since(cache.lastUpdate) < 5*time.Minute
 	}
 	return true
 }
@@ -133,17 +136,25 @@ func (m metacache) keepAlive(ctx context.Context, rpc *peerRESTClient) {
 // baseDirFromPrefix will return the base directory given an object path.
 // For example an object with name prefix/folder/object.ext will return `prefix/folder/`.
 func baseDirFromPrefix(prefix string) string {
-	b := path.Dir(prefix)
-	if b == "." || b == "./" || b == "/" {
-		b = ""
+	dir, _ := listWalkRoot(prefix)
+	return dir
+}
+
+// Only complete components can become the walk root. The unfinished
+// component, even "." or "..", is a byte filter on directory entries.
+func listWalkRoot(prefix string) (string, bool) {
+	dir := prefix[:strings.LastIndexByte(prefix, '/')+1]
+	if !validListBaseDir(dir) {
+		return "", false
 	}
-	if !strings.Contains(prefix, slashSeparator) {
-		b = ""
+	return dir, true
+}
+
+func validListBaseDir(dir string) bool {
+	if runtime.GOOS == globalWindowsOSName && strings.ContainsAny(dir, `\:*?"|<>`) {
+		return false
 	}
-	if len(b) > 0 && !strings.HasSuffix(b, slashSeparator) {
-		b += slashSeparator
-	}
-	return b
+	return dir == "" || (IsValidObjectPrefix(dir) && !strings.HasPrefix(dir, slashSeparator) && filepath.IsLocal(dir))
 }
 
 // update cache with new status.
@@ -153,7 +164,7 @@ func (m *metacache) update(update metacache) {
 	m.lastUpdate = now
 
 	if update.lastHandout.After(m.lastHandout) {
-		m.lastHandout = update.lastUpdate
+		m.lastHandout = update.lastHandout
 		if m.lastHandout.After(now) {
 			m.lastHandout = now
 		}

@@ -1,5 +1,165 @@
 # Changelog
 
+## RELEASE.2026-12-16T00-00-00Z
+
+Package version `20261216000000.0.0`. Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
+Check [server releases](https://github.com/pgsty/silo/releases) and
+[mcli releases](https://github.com/pgsty/mc/releases) for available builds.
+
+### Before upgrading
+
+- When using KES with Vault or OpenBao Transit, upgrade every KES node
+  and close the rollback window before rotating the wrapping key.
+  KES 20261207070000 cannot read entries wrapped with Transit v2 or later.
+  Keep earlier wrapping key versions available for existing entries.
+- A stored object such as `reports` can have independent children such as
+  `reports/2025.csv`. Listings, usage scans and lifecycle rules can now see
+  previously omitted children. Check expiration rules and quota headroom
+  before starting the server. Pause mirrors in both directions, upgrade
+  both sites and clients, then rebuild inventories from page one. Compare
+  destination-only keys with independent records before resuming jobs.
+  ([#396](https://github.com/pgsty/silo/pull/396))
+- If the latest object or a mutable version is ambiguous, reads can return
+  HTTP 503. Restore the unavailable drives or pools and retry. A known,
+  immutable version can still be read when its history is verifiable.
+- Plan a maintenance window. Pause writes, install the same verified
+  binary on all storage peers and restart them together. A single upgraded
+  node can wait indefinitely for peers with matching binaries. Reserve
+  rolling restarts for maintenance on the same version.
+- Before restoring traffic, confirm that every node is ready and all
+  drives are online. Run two consecutive rounds of signed S3 writes and
+  cross-node readbacks through every node. Check the current version
+  before retrying a timed-out write. Run a fresh mirror dry run in each
+  direction before enabling automatic removal.
+- If the backend policy restricts probes to the exact key `probeobject`,
+  allow writes, reads and deletes on `probeobject-*` under the configured
+  tier prefix. Unversioned buckets need no additional API permissions.
+  For S3 and MinIO, each SILO deployment reuses a small set of probe keys.
+  If bucket versioning is suspended, deleting a probe by key can leave a
+  delete marker with version ID `null`.
+- S3 requests with bodies and no header or query signature, including
+  form-signed POST uploads, share a per-node concurrency limit. Reduce
+  concurrency and retry with backoff if the server returns HTTP 429.
+- Snowball imports use the import time for versioned, versioning-suspended
+  and object-locked buckets. Check version order before resuming jobs that
+  compare object timestamps. Unversioned imports can retain archive times.
+- Fan-out uploads inherit retention from the signed form or bucket default.
+  Check each result before retrying. Entries that specify `retention` or
+  `retainUntil` individually fail without invalidating successful entries.
+
+### Storage, listings and replication
+
+- Serialize publication and cleanup of the same key on each drive. Match
+  the observed manifest on distributed commits and verify rollback ownership.
+  Reconcile lost acknowledgements before undoing a minority write.
+  Upgraded peers exchange a fixed-size digest for the write precondition
+  to avoid transferring the full version history on every write.
+- Wait for local write and lock quorums, bucket and IAM startup and service
+  availability before advertising readiness. Liveness remains independent.
+- Checkpoint decommission progress before source retirement. After a
+  restart, count only verified moves. Keep the source attached until the
+  administrative status is complete and destination data has been verified.
+- Honor prefix-based `AbortIncompleteMultipartUpload` rules in the existing
+  cleanup sweep. A matching rule overrides the global stale upload timeout.
+- Return a retryable error when no unique quorum confirms a listed part.
+  An upload retired during a scan can return `NoSuchUpload`. An active
+  upload with no parts still returns an empty listing.
+- Query JSON document arrays with explicit S3 Select wildcards.
+
+- Rewriting `xl.meta` and pruning abandoned inline data now sync a staged
+  replacement before renaming it. A failed staging write preserves the
+  published metadata, including records needed for restore.
+- A suspended DELETE replaces a historical `null` marker. Removing that
+  marker explicitly after re-enabling versioning preserves newer live
+  data. Bulk deletes of missing keys and versions no longer propagate
+  false removals to live mirrors or return unpublished marker IDs.
+- Version purges wait for every recorded replication target. Retried
+  deletes preserve pending work. Stale bucket events cannot delete a
+  recreated bucket based on its name alone. Reconcile ambiguous histories
+  across sites. ([#404](https://github.com/pgsty/silo/pull/404),
+  [#405](https://github.com/pgsty/silo/pull/405),
+  [#419](https://github.com/pgsty/silo/pull/419))
+- Compare listing bounds in byte order, keep long prefixes visible,
+  avoid duplicate directory entries on macOS and retire idle listing
+  caches.
+- Preserve literal keys and version tags in batch replication. In both
+  push and pull jobs, `x-amz-storage-class: STANDARD` matches objects using
+  the default class and excludes delete markers. Pulls report or retry
+  unavailable filter data. Job discovery after restart starts within
+  15–45 seconds.
+- Clean up unselected parts and failed overwrite shards without removing
+  independent children. A missing staging directory after part validation
+  remains retryable. Check quota against the selected multipart size or
+  requested copy range. SFTP propagates write and close errors.
+- Persist bucket protection before exposing a new bucket. Decommission
+  skips rebuildable caches and can resume verified single-version
+  retirements with inline destination data on matching two-pool layouts.
+  ([#409](https://github.com/pgsty/silo/pull/409),
+  [#408](https://github.com/pgsty/silo/pull/408))
+
+### Coordinated mcli behavior
+
+- Check `CopyObject` destination conditions under lock and honor source
+  ETag precedence on COPY and part copy. A HEAD for a missing current key
+  advertises `X-Silo-Copy-If-None-Match: *` unless legacy bucket federation
+  is enabled. Federated COPY forwards destination conditions across
+  deployments. Without the header, `mcli mirror` uses a conditional PUT
+  for single-part create-only transfers.
+- Identify signed replays of writes, deletes and bucket changes on live
+  mirrors. In addition to ordinary permissions, reciprocal jobs require
+  `s3:ReplicateObject` and `s3:ReplicateDelete` on destination keys. For
+  whole-site bucket operations these grants must cover all keys in the
+  bucket. ([#417](https://github.com/pgsty/silo/pull/417),
+  [#420](https://github.com/pgsty/silo/pull/420),
+  [#426](https://github.com/pgsty/silo/pull/426))
+- Confirm peer subscriptions before the first inventory. A one-way
+  S3-to-S3 `mirror --watch --overwrite --remove` that negotiates
+  `X-Silo-Mirror-Rescan: peer-v1` restarts its inventory on peer loss.
+  Other modes still need separate reconciliation after a gap.
+  ([#425](https://github.com/pgsty/silo/pull/425),
+  [mc #195](https://github.com/pgsty/mc/pull/195))
+
+### Configuration and compatibility
+
+- Report a KES endpoint as offline when its key store is unreachable or
+  unavailable. This applies to both single and multiple endpoints.
+- Recheck KES peers once on connection failure during consecutive node
+  restarts for data key generation, encryption, decryption and HMAC.
+  Return HMAC failures to the caller and honor cancellation.
+- Reload the TLS certificate and key after atomic file replacements,
+  including in a certificate directory reached through a symlink.
+- Keep explicit `identity_ldap sts_trusted_proxies` readable on rollback
+  to SILO 20261207. Preserve stored IAM policy overrides in replication.
+  Redact Azure tier secrets in listings and save tier additions, edits
+  and removals before applying them.
+- Return `<Days>0</Days>` for immediate lifecycle transitions and keep
+  date schedules unchanged.
+- Set FTP's public passive address with `public-ip` when operating behind
+  NAT. The control listener uses the configured local address.
+- When `claim_userinfo` is enabled, the UserInfo and ID token subjects must
+  both be present and match.
+- Embedded Console associates LDAP sign-ins with the browser address.
+  Standalone Console keeps its existing login flow.
+
+### Build and deployment
+
+- Use Go 1.27.5, silo-pkg v3.17.5, x/crypto v0.62.0 and x/net v0.65.0.
+  Keep the upstream minio-go SDK at `e5ff8843d678`. Align the standalone
+  debugging modules with the server where they share dependencies.
+- Update NKeys to v0.5.1 for NATS notifications. Test against NATS Server
+  v2.15.4 with jwt/v2 v2.9.1.
+- Use klauspost/compress v1.21.0 for consistent S2 short-write errors.
+  Update pgzip to v1.3.1 so S3 Select and Snowball accept gzip streams
+  with a header checksum covering optional fields.
+  Build static curl 8.24.0 and refresh the Go, UBI 9 and BusyBox image
+  digests. Update release tooling and validate charts with Helm v4.3.3.
+- Embed Console v2.8.5 (`3d4dd70b50a6`) and select mcli 20261216000000
+  (`7b509c194670`) in the module graph. Pin the matching Linux mcli
+  archives for container builds.
+- Helm chart 7.3.5 selects `RELEASE.2026-12-16T00-00-00Z` for Server and mcli.
+- The Console worker can process a late
+  usage listing page without extending the total scan timeout.
+
 ## RELEASE.2026-12-07T07-00-00Z
 
 Package version: `20261207070000.0.0`. This release follows the 20261112

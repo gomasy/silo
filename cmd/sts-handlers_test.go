@@ -20,6 +20,12 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -42,9 +48,16 @@ import (
 	"github.com/minio/minio-go/v7"
 	cr "github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/set"
+	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/minio/minio-go/v7/pkg/tags"
+	"github.com/minio/minio/internal/arn"
+	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/config"
+	idplugin "github.com/minio/minio/internal/config/identity/plugin"
 	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/mux"
 	"github.com/pgsty/silo-pkg/v3/ldap"
+	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
@@ -431,6 +444,15 @@ func (s *TestSuiteIAM) TestSTSWithTags(c *check) {
       } }
     },
     {
+      "Effect": "Allow",
+      "Action": "s3:PutObjectTagging",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {
+        "StringEquals": { "s3:RequestObjectTag/security": "public", "s3:RequestObjectTag/virus": "true" },
+        "Null": { "s3:ExistingObjectTag/virus": "true" }
+      }
+    },
+    {
       "Effect":     "Allow",
       "Action":     "s3:DeleteObject",
       "Resource":    "arn:aws:s3:::%s/*"
@@ -456,7 +478,7 @@ func (s *TestSuiteIAM) TestSTSWithTags(c *check) {
       }
     }
   ]
-}`, bucket, bucket, bucket, bucket, bucket)
+}`, bucket, bucket, bucket, bucket, bucket, bucket)
 	err = s.adm.AddCannedPolicy(ctx, policy, policyBytes)
 	if err != nil {
 		c.Fatalf("policy add error: %v", err)
@@ -1094,6 +1116,7 @@ func TestIAMWithLDAPServerSuite(t *testing.T) {
 				}
 
 				suite.SetUpSuite(c)
+				defer suite.TearDownSuite(c)
 				suite.SetUpLDAP(c, ldapServer)
 				suite.TestLDAPSTS(c)
 				suite.TestLDAPPolicyEntitiesLookup(c)
@@ -1105,7 +1128,6 @@ func TestIAMWithLDAPServerSuite(t *testing.T) {
 				suite.TestLDAPCyrillicUser(c)
 				suite.TestLDAPLongNonASCIIDN(c)
 				suite.TestLDAPSlashDN(c)
-				suite.TearDownSuite(c)
 			},
 		)
 	}
@@ -1467,6 +1489,7 @@ func TestIAMWithLDAPNonNormalizedBaseDNConfigServerSuite(t *testing.T) {
 				}
 
 				suite.SetUpSuite(c)
+				defer suite.TearDownSuite(c)
 				suite.SetUpLDAPWithNonNormalizedBaseDN(c, ldapServer)
 				suite.TestLDAPSTS(c)
 				suite.TestLDAPPolicyEntitiesLookup(c)
@@ -1475,7 +1498,6 @@ func TestIAMWithLDAPNonNormalizedBaseDNConfigServerSuite(t *testing.T) {
 				suite.TestLDAPSTSServiceAccountsWithUsername(c)
 				suite.TestLDAPSTSServiceAccountsWithGroups(c)
 				suite.TestLDAPSlashDN(c)
-				suite.TearDownSuite(c)
 			},
 		)
 	}
@@ -1537,6 +1559,423 @@ func (matchingAuthError) Is(target error) bool {
 
 func targetIsLDAPAuthFailure(target error) bool {
 	return target != nil && target.Error() == "ldap authentication failed"
+}
+
+func assertSTSErrorResponse(t *testing.T, rec *httptest.ResponseRecorder, code STSErrorCode) {
+	t.Helper()
+	var resp STSErrorResponse
+	mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+	want := stsErrCodes.ToSTSErr(code)
+	if rec.Code != want.HTTPStatusCode || resp.Error.Code != want.Code {
+		t.Errorf("got %d %s, want %d %s", rec.Code, resp.Error.Code, want.HTTPStatusCode, want.Code)
+	}
+}
+
+func TestAssumeRolePolicyDuration(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "sts-limit", `{"Effect":"Deny","Action":["sts:AssumeRole"],
+		"Condition":{"NumericGreaterThan":{"sts:DurationSeconds":"1800"}}}`)
+	user := iamAdminUser(ctx, t, sys, "sts-user", "sts-limit")
+	member := iamAdminUser(ctx, t, sys, "sts-member", "readonly")
+	_, err := sys.AddUsersToGroup(ctx, "sts-group", []string{member.AccessKey})
+	mustIAM(t, err)
+	_, err = sys.PolicyDBSet(ctx, "sts-group", "sts-limit", regUser, true)
+	mustIAM(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		caller     auth.Credentials
+		requested  string
+		configured string
+		allowed    bool
+	}{
+		{"root", globalActiveCred, "", "", true},
+		{"no policy", iamAdminUser(ctx, t, sys, "sts-unmapped", ""), "", "", true},
+		{"at limit without explicit allow", user, "1800", "", true},
+		{"above limit", user, "1801", "", false},
+		{"group limit with default lifetime", member, "", "", false},
+		{"shorter configured lifetime", member, "3600", "15m", true},
+		{"longer configured lifetime", member, "900", "1h", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvMinioStsDuration, tc.configured)
+			form := url.Values{stsAction: {assumeRole}, stsVersion: {stsAPIVersion}}
+			if tc.requested != "" {
+				form.Set(stsDurationSeconds, tc.requested)
+			}
+			body := form.Encode()
+			req := httptest.NewRequest(http.MethodPost, "https://example.org/", strings.NewReader(body))
+			req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+			req.Header.Set(xhttp.AmzContentSha256, getSHA256Hash([]byte(body)))
+			req = signer.SignV4STS(*req, tc.caller.AccessKey, tc.caller.SecretKey, globalSite.Region())
+			rec := httptest.NewRecorder()
+			before := len(sys.store.GetSTSAndServiceAccounts())
+			(&stsAPIHandlers{}).AssumeRole(rec, req)
+			if tc.allowed {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected success, got HTTP %d", rec.Code)
+				}
+				var resp AssumeRoleResponse
+				mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				if !resp.Result.Credentials.IsTemp() {
+					t.Error("missing temporary credentials")
+				}
+				return
+			}
+			assertSTSErrorResponse(t, rec, ErrSTSAccessDenied)
+			if len(sys.store.GetSTSAndServiceAccounts()) != before {
+				t.Error("denied request changed stored credentials")
+			}
+		})
+	}
+}
+
+func TestSSOPolicyDuration(t *testing.T) {
+	p, err := policy.ParseConfig(strings.NewReader(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Deny","Action":["sts:AssumeRoleWithWebIdentity"],
+		 "Condition":{"NumericGreaterThan":{"sts:DurationSeconds":"1800"}}}]}`))
+	mustIAM(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		requested  string
+		configured string
+		remaining  time.Duration
+		seconds    string
+		allowed    bool
+	}{
+		{"short token", "", "", 15 * time.Minute, "900", true},
+		{"long token", "", "", time.Hour, "3600", false},
+		{"token expiry retained with configuration", "", "15m", time.Hour, "3600", false},
+		{"at limit", "1800", "", 1800*time.Second - time.Millisecond, "1800", true},
+		{"one second above limit", "1801", "", 1801*time.Second - time.Millisecond, "1801", false},
+		{"shorter configured lifetime", "3600", "15m", 15 * time.Minute, "900", true},
+		{"longer configured lifetime", "900", "1h", time.Hour, "3600", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(config.EnvMinioStsDuration, tc.configured)
+			values, err := getSSOConditionValues(tc.requested, tc.remaining)
+			mustIAM(t, err)
+			if got := values[stsDurationSeconds]; !slices.Equal(got, []string{tc.seconds}) {
+				t.Fatalf("got duration %v, want %s seconds", got, tc.seconds)
+			}
+			allowed := p.IsAllowed(policy.Args{
+				Action:          policy.AssumeRoleWithWebIdentityAction,
+				DenyOnly:        true,
+				ConditionValues: values,
+			})
+			if allowed != tc.allowed {
+				t.Errorf("got allowed=%v, want %v", allowed, tc.allowed)
+			}
+		})
+	}
+
+	t.Setenv(config.EnvMinioStsDuration, "")
+	if _, err := getSSOConditionValues("899", time.Hour); !errors.Is(err, auth.ErrInvalidDuration) {
+		t.Errorf("got %v, want invalid duration", err)
+	}
+}
+
+func TestSTSDirectoryPolicyConditions(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "sts-directory", `{"Effect":"Deny","Action":["sts:AssumeRoleLDAPIdentity"],
+		"Condition":{"StringEquals":{"ldap:username":"alex","ldap:groups":"cn=staff,dc=example"}}}`)
+	req := httptest.NewRequest(http.MethodPost, "https://example.org/", nil)
+	req.Form = url.Values{stsAction: {ldapIdentity}}
+	cred := auth.Credentials{
+		ParentUser: "uid=alex,dc=example", Groups: []string{"cn=staff,dc=example"},
+		SessionToken: "session", Expiration: UTCNow().Add(time.Hour),
+	}
+	claims := stsClaims{ldapUserN: "alex", ldapUser: cred.ParentUser}
+	check := func() STSErrorCode {
+		return checkSTSAction(req, policy.AssumeRoleLDAPIdentityAction, cred, claims, time.Hour, "sts-directory")
+	}
+	if code := check(); code != ErrSTSAccessDenied {
+		t.Errorf("expected the directory name and group to match, got %v", code)
+	}
+	cred.Groups = nil
+	if code := check(); code != ErrSTSNone {
+		t.Errorf("expected a non-member to be allowed, got %v", code)
+	}
+	if req.Form.Get(stsAction) != ldapIdentity || cred.Claims != nil {
+		t.Error("policy evaluation changed the request or credentials")
+	}
+}
+
+func TestAssumeRoleWithCustomTokenPolicy(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	batchAuthzPolicy(ctx, t, sys, "sts-custom", `{"Effect":"Deny","Action":["sts:AssumeRoleWithCustomToken"],
+		"Condition":{"NumericEquals":{"sts:DurationSeconds":"1800"}}}`)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(idplugin.AuthNSuccessResponse{User: "alex", MaxValiditySeconds: 1800})
+	}))
+	t.Cleanup(provider.Close)
+	u, err := xnet.ParseHTTPURL(provider.URL)
+	mustIAM(t, err)
+	role, err := arn.NewIAMRoleARN("sts-custom", "")
+	mustIAM(t, err)
+	const partial = "sts-custom,undefined"
+	for _, tc := range []struct {
+		name, policies, requested string
+		authz                     bool
+		want                      STSErrorCode
+	}{
+		{"partial role", partial, "900", false, ErrSTSNone},
+		{"partial role at provider limit", partial, "3600", false, ErrSTSAccessDenied},
+		{"missing role policies", "undefined", "3600", false, ErrSTSInvalidParameterValue},
+		{"external authorization only", "undefined", "3600", true, ErrSTSNone},
+		{"external authorization with local policy", partial, "900", true, ErrSTSNone},
+		{"local deny with external authorization", partial, "3600", true, ErrSTSAccessDenied},
+		{"policy load error", "unavailable", "900", true, ErrSTSInternalError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.authz {
+				iamAdminPlugin(t, true)
+			}
+			if tc.policies == "unavailable" {
+				store := sys.store.IAMStorageAPI
+				sys.store.IAMStorageAPI = &batchPolicyOutage{IAMStorageAPI: store, failed: tc.policies, err: errErasureReadQuorum}
+				t.Cleanup(func() { sys.store.IAMStorageAPI = store })
+			}
+			plugin := idplugin.New(t.Context(), idplugin.Args{
+				URL: u, RoleARN: role, RolePolicy: tc.policies, CloseRespFn: xhttp.DrainBody,
+			})
+			previous := newGlobalAuthNPluginFn()
+			setGlobalAuthNPlugin(plugin)
+			t.Cleanup(func() { setGlobalAuthNPlugin(previous) })
+			sys.rolesMap = plugin.GetRoleInfo()
+
+			req := httptest.NewRequest(http.MethodPost, "https://example.org/", nil)
+			req.Form = url.Values{
+				stsAction: {customTokenIdentity}, stsToken: {"test"}, stsRoleArn: {role.String()}, stsDurationSeconds: {tc.requested},
+			}
+			rec := httptest.NewRecorder()
+			before := len(sys.store.GetSTSAndServiceAccounts())
+			(&stsAPIHandlers{}).AssumeRoleWithCustomToken(rec, req)
+			if tc.want == ErrSTSNone {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected success, got HTTP %d", rec.Code)
+				}
+				var resp AssumeRoleWithCustomTokenResponse
+				mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				if !resp.Result.Credentials.IsTemp() {
+					t.Error("missing temporary credentials")
+				}
+				return
+			}
+			assertSTSErrorResponse(t, rec, tc.want)
+			if len(sys.store.GetSTSAndServiceAccounts()) != before {
+				t.Error("failed request changed stored credentials")
+			}
+		})
+	}
+}
+
+func TestAssumeRoleWithCertificateChain(t *testing.T) {
+	ctx, sys := iamAdminFixture(t)
+	sys.STSTLSConfig.Enabled = true
+
+	issue := func(name string, isCA bool, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		mustIAM(t, err)
+		cert := &x509.Certificate{
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			BasicConstraintsValid: true,
+			IsCA:                  isCA,
+		}
+		if isCA {
+			cert.KeyUsage = x509.KeyUsageCertSign
+		} else {
+			cert.KeyUsage = x509.KeyUsageDigitalSignature
+			cert.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		if parent == nil {
+			parent, signer = cert, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, cert, parent, &key.PublicKey, signer)
+		mustIAM(t, err)
+		cert, err = x509.ParseCertificate(der)
+		mustIAM(t, err)
+		return cert, key
+	}
+	root, rootKey := issue("root", true, nil, nil)
+	intermediate, intermediateKey := issue("intermediate", true, root, rootKey)
+	leaf, _ := issue("readonly", false, intermediate, intermediateKey)
+	direct, _ := issue("readonly", false, root, rootKey)
+	batchAuthzPolicy(ctx, t, sys, "sts-certificate", `{"Effect":"Deny","Action":["sts:AssumeRoleWithClientCertificate"]}`)
+	restricted, _ := issue("sts-certificate", false, root, rootKey)
+	unmapped, _ := issue("sts-undefined", false, root, rootKey)
+	longChain := append([]*x509.Certificate{leaf}, slices.Repeat([]*x509.Certificate{intermediate}, 11)...)
+
+	previousRoots := globalRootCAs
+	t.Cleanup(func() { globalRootCAs = previousRoots })
+	globalRootCAs = x509.NewCertPool()
+	globalRootCAs.AddCert(root)
+
+	for _, tc := range []struct {
+		name       string
+		chain      []*x509.Certificate
+		skipVerify bool
+		wantErr    STSErrorCode
+	}{
+		{"directly issued leaf", []*x509.Certificate{direct}, false, ErrSTSNone},
+		{"mapped policy denies issuance", []*x509.Certificate{restricted}, false, ErrSTSAccessDenied},
+		{"missing policy keeps storage error", []*x509.Certificate{unmapped}, false, ErrSTSInternalError},
+		{"verified chain", []*x509.Certificate{leaf, intermediate}, false, ErrSTSNone},
+		{"missing intermediate", []*x509.Certificate{leaf}, false, ErrSTSInvalidClientCertificate},
+		{"single leaf without verification", []*x509.Certificate{leaf}, true, ErrSTSNone},
+		{"leaf out of order", []*x509.Certificate{intermediate, leaf}, false, ErrSTSInvalidClientCertificate},
+		{"leaf out of order without verification", []*x509.Certificate{intermediate, leaf}, true, ErrSTSInvalidClientCertificate},
+		{"no certificates", nil, false, ErrSTSMissingParameter},
+		{"only CA", []*x509.Certificate{intermediate}, false, ErrSTSMissingParameter},
+		{"multiple leaves", []*x509.Certificate{leaf, leaf}, false, ErrSTSInvalidParameterValue},
+		{"ten CAs", longChain[:11], false, ErrSTSNone},
+		{"too many CAs", longChain, false, ErrSTSTooManyIntermediateCAs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sys.STSTLSConfig.InsecureSkipVerify = tc.skipVerify
+			req := httptest.NewRequest(http.MethodPost, "https://example.org/", nil)
+			req.TLS.PeerCertificates = slices.Clone(tc.chain)
+			rec := httptest.NewRecorder()
+			(&stsAPIHandlers{}).AssumeRoleWithCertificate(rec, req)
+
+			if !slices.Equal(req.TLS.PeerCertificates, tc.chain) {
+				t.Error("handler modified the TLS peer chain")
+			}
+			if tc.wantErr == ErrSTSNone {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("expected success, got %d %s", rec.Code, rec.Body.String())
+				}
+				var resp AssumeRoleWithCertificateResponse
+				mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &resp))
+				if cred := resp.Result.Credentials; cred.AccessKey == "" || !cred.IsTemp() {
+					t.Error("missing temporary credentials")
+				}
+				return
+			}
+			assertSTSErrorResponse(t, rec, tc.wantErr)
+		})
+	}
+}
+
+func TestSTSTraceBodies(t *testing.T) {
+	iamAdminFixture(t)
+	router := mux.NewRouter()
+	registerSTSRouter(router)
+
+	const path = "/sts-trace-bodies"
+	form := url.Values{stsAction: {assumeRole}, stsVersion: {stsAPIVersion}}.Encode()
+	req := httptest.NewRequest(http.MethodPost, "http://localhost"+path, strings.NewReader(form))
+	req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+	req.Header.Set(xhttp.AmzContentSha256, getSHA256Hash([]byte(form)))
+	req = signer.SignV4STS(*req, globalActiveCred.AccessKey, globalActiveCred.SecretKey, globalSite.Region())
+	rec, trace := recordHTTPTrace(t, req, router)
+	if rec.Code != http.StatusOK || trace.RespInfo.StatusCode != rec.Code {
+		t.Fatalf("AssumeRole status = %d, trace status = %d", rec.Code, trace.RespInfo.StatusCode)
+	}
+	var response AssumeRoleResponse
+	mustIAM(t, xml.Unmarshal(rec.Body.Bytes(), &response))
+	cred := response.Result.Credentials
+	if cred.SessionToken == "" || cred.SecretKey == "" {
+		t.Fatal("expected the client to receive session credentials")
+	}
+	if trace.ReqInfo.Headers.Get(xhttp.Authorization) != "AWS4-HMAC-SHA256 **REDACTED**" {
+		t.Error("expected only the signing scheme in the trace")
+	}
+	data, err := json.Marshal(trace)
+	mustIAM(t, err)
+	if bytes.Contains(data, []byte(cred.SessionToken)) || bytes.Contains(data, []byte(cred.SecretKey)) {
+		t.Error("unexpected session credentials in trace metadata")
+	}
+	if string(trace.ReqInfo.Body) != "<BLOB>" || string(trace.RespInfo.Body) != "<BLOB>" {
+		t.Error("expected placeholders for both STS bodies")
+	}
+
+	// Missing fields return a diagnostic response without contacting a provider.
+	const ldapQuery = "Action=" + ldapIdentity + "&Version=" + stsAPIVersion + "&LDAPUsername=&LDAPPassword="
+	for _, tc := range []struct {
+		name, target, body, wantQuery string
+	}{
+		{"missing version", path, "Action=" + webIdentity, ""},
+		{"missing username", path + "?" + ldapQuery + "example", "", ldapQuery + "*REDACTED*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+			req.Header.Set(xhttp.ContentType, "application/x-www-form-urlencoded")
+			rec, trace := recordHTTPTrace(t, req, router)
+			if rec.Code != http.StatusBadRequest || trace.RespInfo.StatusCode != rec.Code {
+				t.Fatalf("status = %d, trace status = %d", rec.Code, trace.RespInfo.StatusCode)
+			}
+			if trace.ReqInfo.RawQuery != tc.wantQuery || string(trace.ReqInfo.Body) != "<BLOB>" {
+				t.Error("unexpected STS request trace")
+			}
+			if rec.Body.Len() == 0 || !bytes.Equal(trace.RespInfo.Body, rec.Body.Bytes()) {
+				t.Error("expected the STS error response in the trace")
+			}
+		})
+	}
+}
+
+func TestSTSSessionPolicySizeLimits(t *testing.T) {
+	const doc = `{"ID":"read","Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::example/*"}]}`
+	padded := strings.Repeat(" ", maxBucketPolicySize-len(doc)) + doc
+	compact, formatted := stsClaims{}, stsClaims{}
+	if err := compact.populateSessionPolicy(url.Values{stsPolicy: {doc}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := formatted.populateSessionPolicy(url.Values{stsPolicy: {padded}}); err != nil {
+		t.Fatalf("policy at document limit: %v", err)
+	}
+	if got := formatted[policy.SessionPolicyName]; got == nil || got != compact[policy.SessionPolicyName] {
+		t.Fatal("formatting changed the session policy claim")
+	}
+
+	overLimit := padded + " "
+	if _, err := parseSessionPolicyStrictBytes([]byte(overLimit)); !errors.Is(err, errSessionPolicyTooLarge) {
+		t.Fatalf("document above input limit: got %v, want %v", err, errSessionPolicyTooLarge)
+	}
+	// The ID is retained when marshaling, unlike the padding above.
+	largeID := strings.Replace(doc, "read", strings.Repeat("x", maxSTSSessionPolicySize), 1)
+	for _, document := range []string{overLimit, largeID} {
+		claims := stsClaims{}
+		if err := claims.populateSessionPolicy(url.Values{stsPolicy: {document}}); !errors.Is(err, errSessionPolicyTooLarge) {
+			t.Fatalf("policy of %d bytes: got %v, want %v", len(document), err, errSessionPolicyTooLarge)
+		}
+		if _, ok := claims[policy.SessionPolicyName]; ok {
+			t.Fatal("rejected policy populated a claim")
+		}
+	}
+}
+
+func TestSTSLDAPBindErrorPrecedesSessionPolicy(t *testing.T) {
+	_, sys := iamAdminFixture(t)
+	// An out-of-range port makes the bind fail without contacting a server.
+	sys.LDAPConfig.LDAP.ServerAddr = "127.0.0.1:65536"
+	form := url.Values{
+		stsAction:       {ldapIdentity},
+		stsVersion:      {stsAPIVersion},
+		stsLDAPUsername: {"test-user"},
+		stsLDAPPassword: {"test-password"},
+		stsPolicy:       {"{}"}, // STS requires a policy version.
+	}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	withGlobalSTSLDAPLoginRateLimiterForTest(newSTSLDAPLoginRateLimiter(time.Minute, 1, stsLDAPLoginEntryTTL), func() {
+		(&stsAPIHandlers{}).AssumeRoleWithLDAPIdentity(rec, req)
+	})
+
+	var resp STSErrorResponse
+	if err := xml.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	want := stsErrCodes.ToSTSErr(ErrSTSUpstreamError)
+	if rec.Code != want.HTTPStatusCode || resp.Error.Code != want.Code || resp.Error.Message != want.Description {
+		t.Fatalf("expected LDAP upstream error, got %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestSTSLDAPLoginRateLimiter(t *testing.T) {
@@ -1869,6 +2308,100 @@ func TestGetSTSLDAPLoginSourceIPTrustedProxyFallsBackToPeerWithoutForwardingHead
 		if got := getSTSLDAPLoginSourceIP(req); got != "192.0.2.10" {
 			t.Fatalf("expected trusted proxy path without forwarding headers to fall back to peer address, got %q", got)
 		}
+	})
+}
+
+func TestConsoleLDAPLoginSource(t *testing.T) {
+	const clientIP = "203.0.113.10"
+	previous := globalBrowserEnabled
+	t.Cleanup(func() { globalBrowserEnabled = previous })
+	globalBrowserEnabled = true
+
+	request := func() *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.RemoteAddr = "127.0.0.1:9000"
+		r.Header.Set("X-Forwarded-For", clientIP)
+		return r
+	}
+	check := func(r *http.Request, want string) {
+		t.Helper()
+		_, trace := recordHTTPTrace(t, r, consoleLDAPLoginMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := getSTSLDAPLoginSourceIP(r); got != want {
+				t.Errorf("source = %q, want %q", got, want)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})))
+		if trace.ReqInfo.Headers.Get(consoleLDAPLoginHeader) != "" {
+			t.Error("local login ID in trace")
+		}
+	}
+
+	withLDAPSTSTrustedProxiesForTest(t, "", func() {
+		check(request(), "127.0.0.1")
+		r := request()
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		second := r.Clone(r.Context())
+		check(r, clientIP)
+		check(second, "127.0.0.1")
+
+		r = request()
+		finish := beginConsoleLDAPLogin(clientIP, r.Header)
+		finish()
+		check(r, "127.0.0.1")
+
+		r = request()
+		r.RemoteAddr = "192.0.2.10:9000"
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		check(r, "192.0.2.10")
+
+		r = request()
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		globalBrowserEnabled = false
+		check(r, "127.0.0.1")
+		globalBrowserEnabled = true
+	})
+	withLDAPSTSTrustedProxiesForTest(t, clientIP, func() {
+		r := request()
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		check(r, "127.0.0.1")
+	})
+	withLDAPSTSTrustedProxiesForTest(t, "127.0.0.1", func() {
+		r := request()
+		r.Header.Set("X-Real-IP", "192.0.2.20")
+		defer beginConsoleLDAPLogin(clientIP, r.Header)()
+		check(r, "192.0.2.20")
+	})
+}
+
+func TestReserveSTSLDAPLoginFromConsole(t *testing.T) {
+	previous := globalBrowserEnabled
+	t.Cleanup(func() { globalBrowserEnabled = previous })
+	globalBrowserEnabled = true
+	limiter := newSTSLDAPLoginRateLimiter(time.Hour, 1, time.Minute)
+	withGlobalSTSLDAPLoginRateLimiterForTest(limiter, func() {
+		withLDAPSTSTrustedProxiesForTest(t, "", func() {
+			reserve := func(ip string) bool {
+				r := httptest.NewRequest(http.MethodPost, "/", nil)
+				r.RemoteAddr = "127.0.0.1:9000"
+				r.Header.Set("X-Forwarded-For", ip)
+				defer beginConsoleLDAPLogin(ip, r.Header)()
+				var reservation *stsLDAPLoginReservation
+				consoleLDAPLoginMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					reservation = reserveSTSLDAPLogin(r)
+				})).ServeHTTP(httptest.NewRecorder(), r)
+				if reservation == nil {
+					return false
+				}
+				reservation.Commit()
+				return true
+			}
+			if !reserve("192.0.2.10") || !reserve("192.0.2.11") || reserve("192.0.2.10") {
+				t.Error("expected separate budgets per browser address and a shared budget for the same address")
+			}
+			if !limiter.Allow("127.0.0.1") {
+				t.Error("unexpected use of the loopback budget")
+			}
+		})
 	})
 }
 
@@ -2531,7 +3064,7 @@ func (s *TestSuiteIAM) TestLDAPSTS(c *check) {
 		c.Fatalf("Error initializing client: %v", err)
 	}
 
-	// Validate that user listing does not return any entries
+	// The only listed user has a direct policy.
 	usersList, err := s.adm.ListUsers(ctx)
 	if err != nil {
 		c.Fatalf("list users should not fail: %v", err)
@@ -2597,6 +3130,32 @@ func (s *TestSuiteIAM) TestLDAPSTS(c *check) {
 	if _, err = s.adm.DetachPolicyLDAP(ctx, groupReq); err != nil {
 		c.Fatalf("Unable to detach group policy: %v", err)
 	}
+	// Detaching the last binding leaves an active LDAP session. ListUsers
+	// must still include its parent, with no direct policy.
+	usersList, err = s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
+	parent, ok := usersList[userDN]
+	if len(usersList) != 1 || !ok || parent.PolicyName != "" || parent.Status != madmin.AccountEnabled {
+		c.Fatalf("expected only the active LDAP parent without a direct policy, got %d users, policy %q, status %q", len(usersList), parent.PolicyName, parent.Status)
+	}
+}
+
+func (s *TestSuiteIAM) checkNewLDAPUser(ctx context.Context, c *check, previous map[string]madmin.UserInfo, dn, policy string) {
+	c.Helper()
+	users, err := s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
+	user, ok := users[dn]
+	if !ok || user.PolicyName != policy || user.Status != madmin.AccountEnabled {
+		c.Fatalf("expected the normalized user with policy %q, got policy %q and status %q", policy, user.PolicyName, user.Status)
+	}
+	delete(users, dn)
+	if !reflect.DeepEqual(users, previous) {
+		c.Fatal("expected exactly one new LDAP user under the normalized DN")
+	}
 }
 
 func (s *TestSuiteIAM) TestLDAPUnicodeVariationsLegacyAPI(c *check) {
@@ -2653,6 +3212,11 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariationsLegacyAPI(c *check) {
 	}
 
 	actualUserDN := mustNormalizeDN("uid=svc.algorithm,OU=swengg,DC=min,DC=io")
+	// Other tests in this suite may already have active LDAP sessions.
+	previous, err := s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
 
 	// \uFE52 is the unicode dot SMALL FULL STOP used below:
 	userDNWithUnicodeDot := "uid=svc﹒algorithm,OU=swengg,DC=min,DC=io"
@@ -2666,17 +3230,7 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariationsLegacyAPI(c *check) {
 		c.Fatalf("Expected to generate STS creds, got err: %#v", err)
 	}
 
-	usersList, err := s.adm.ListUsers(ctx)
-	if err != nil {
-		c.Fatalf("list users should not fail: %v", err)
-	}
-	if len(usersList) != 1 {
-		c.Fatalf("expected user listing output: %#v", usersList)
-	}
-	uinfo := usersList[actualUserDN]
-	if uinfo.PolicyName != policy || uinfo.Status != madmin.AccountEnabled {
-		c.Fatalf("expected user listing content: %v", uinfo)
-	}
+	s.checkNewLDAPUser(ctx, c, previous, actualUserDN, policy)
 
 	minioClient, err := minio.New(s.endpoint, &minio.Options{
 		Creds:     cr.NewStaticV4(value.AccessKeyID, value.SecretAccessKey, value.SessionToken),
@@ -2805,6 +3359,11 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariations(c *check) {
 	}
 
 	actualUserDN := mustNormalizeDN("uid=svc.algorithm,OU=swengg,DC=min,DC=io")
+	// Other tests in this suite may already have active LDAP sessions.
+	previous, err := s.adm.ListUsers(ctx)
+	if err != nil {
+		c.Fatal(err)
+	}
 
 	// \uFE52 is the unicode dot SMALL FULL STOP used below:
 	userDNWithUnicodeDot := "uid=svc﹒algorithm,OU=swengg,DC=min,DC=io"
@@ -2823,17 +3382,7 @@ func (s *TestSuiteIAM) TestLDAPUnicodeVariations(c *check) {
 		c.Fatalf("Expected to generate STS creds, got err: %#v", err)
 	}
 
-	usersList, err := s.adm.ListUsers(ctx)
-	if err != nil {
-		c.Fatalf("list users should not fail: %v", err)
-	}
-	if len(usersList) != 1 {
-		c.Fatalf("expected user listing output: %#v", usersList)
-	}
-	uinfo := usersList[actualUserDN]
-	if uinfo.PolicyName != policy || uinfo.Status != madmin.AccountEnabled {
-		c.Fatalf("expected user listing content: %v", uinfo)
-	}
+	s.checkNewLDAPUser(ctx, c, previous, actualUserDN, policy)
 
 	minioClient, err := minio.New(s.endpoint, &minio.Options{
 		Creds:     cr.NewStaticV4(value.AccessKeyID, value.SecretAccessKey, value.SessionToken),
@@ -4017,7 +4566,7 @@ func (s *TestSuiteIAM) TestOpenIDServiceAcc(c *check) {
 var testAppParams = OpenIDClientAppParams{
 	ClientID:     "minio-client-app",
 	ClientSecret: "minio-client-app-secret",
-	ProviderURL:  "http://127.0.0.1:5556/dex",
+	ProviderURL:  os.Getenv(EnvTestOpenIDServer),
 	RedirectURL:  "http://127.0.0.1:10000/oauth_callback",
 }
 

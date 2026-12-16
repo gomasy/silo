@@ -29,35 +29,53 @@ import (
 // https://docs.aws.amazon.com/AmazonS3/latest/userguide/selecting-content-from-objects.html
 const maxDocumentSize = 10 << 20
 
+// A compact array can fit one value per two bytes of a record. Use that
+// count to bound decoded values while still allowing larger sparse documents.
+const maxDocumentValues = maxCharsPerRecord / 2
+
 // Reader - JSON record reader for S3Select.
 type Reader struct {
 	args       *ReaderArgs
 	decoder    *jstream.Decoder
 	valueCh    chan *jstream.MetaValue
 	readCloser io.ReadCloser
+
+	// Expand a DOCUMENT root array one row at a time for a FROM wildcard.
+	// The decoder already bounds the document. Avoid a second array of
+	// cloned records, especially for queries with a small LIMIT.
+	ExpandRootArray bool
+	remaining       []any
 }
 
 // Read - reads single record.
 func (r *Reader) Read(dst sql.Record) (sql.Record, error) {
-	v, ok := <-r.valueCh
-	if !ok {
-		if err := r.decoder.Err(); err != nil {
-			return nil, errJSONParsingError(err)
+	var value any
+	for len(r.remaining) == 0 {
+		v, ok := <-r.valueCh
+		if !ok {
+			if err := r.decoder.Err(); err != nil {
+				return nil, errJSONParsingError(err)
+			}
+			return nil, io.EOF
 		}
-		return nil, io.EOF
+		if r.ExpandRootArray && v.ValueType == jstream.Array {
+			r.remaining, _ = v.Value.([]any)
+			continue
+		}
+		value = v.Value
+		break
 	}
-
-	var kvs jstream.KVS
-	if v.ValueType == jstream.Object {
-		// This is a JSON object type (that preserves key
-		// order)
-		kvs, _ = v.Value.(jstream.KVS)
-	} else {
-		// To be AWS S3 compatible Select for JSON needs to
-		// output non-object JSON as single column value
-		// i.e. a map with `_1` as key and value as the
-		// non-object.
-		kvs = jstream.KVS{jstream.KV{Key: "_1", Value: v.Value}}
+	fromArray := len(r.remaining) > 0
+	if fromArray {
+		value = r.remaining[0]
+		r.remaining[0] = nil
+		r.remaining = r.remaining[1:]
+	}
+	kvs, ok := value.(jstream.KVS)
+	if !ok {
+		// Non-object rows have one unnamed column, including scalar
+		// elements of an explicitly selected array.
+		kvs = jstream.KVS{{Key: "_1", Value: value}}
 	}
 
 	dstRec, ok := dst.(*Record)
@@ -65,6 +83,7 @@ func (r *Reader) Read(dst sql.Record) (sql.Record, error) {
 		dstRec = &Record{}
 	}
 	dstRec.KVS = kvs
+	dstRec.fromArray = fromArray
 	dstRec.SelectFormat = sql.SelectFmtJSON
 	return dstRec, nil
 }
@@ -83,7 +102,8 @@ func (r *Reader) Close() error {
 // NewReader - creates new JSON reader using readCloser.
 func NewReader(readCloser io.ReadCloser, args *ReaderArgs) *Reader {
 	readCloser = &syncReadCloser{rc: readCloser}
-	d := jstream.NewDecoder(io.LimitReader(readCloser, maxDocumentSize), 0).ObjectAsKVS().MaxDepth(100)
+	d := jstream.NewDecoder(io.LimitReader(readCloser, maxDocumentSize), 0).
+		ObjectAsKVS().MaxDepth(100).MaxValues(maxDocumentValues)
 	return &Reader{
 		args:       args,
 		decoder:    d,

@@ -2,7 +2,11 @@ package jstream
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
+	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func mkReader(s string) *bytes.Reader { return bytes.NewReader([]byte(s)) }
@@ -272,5 +276,101 @@ func TestDecoderMaxDepth(t *testing.T) {
 		if !test.mustFail && err != nil {
 			t.Fatalf("unexpected error: %q", err)
 		}
+	}
+}
+
+func TestDecoderMaxValues(t *testing.T) {
+	// The object, array, two elements and empty object count as five values.
+	const input = `{"items":[null,2],"meta":{}}`
+	for _, test := range []struct {
+		limit   int
+		records int
+		err     error
+	}{
+		{-1, 1, nil},
+		{0, 1, nil},
+		{5, 1, nil},
+		{4, 0, ErrMaxValues},
+	} {
+		d := NewDecoder(mkReader(input), 0).ObjectAsKVS().MaxValues(test.limit)
+		var records int
+		for range d.Stream() {
+			records++
+		}
+		if records != test.records || d.Err() != test.err {
+			t.Errorf("limit %d: got %d records, %v, want %d records, %v", test.limit, records, d.Err(), test.records, test.err)
+		}
+	}
+}
+
+func TestDecoderMaxValuesWindow(t *testing.T) {
+	// With one buffered record, count three consecutive records at a time.
+	// The first two windows contain six values each, the last contains seven.
+	d := NewDecoder(mkReader(`[1,2] true [3] [4,5] [6]`), 0).MaxValues(6)
+	d.metaCh = make(chan *MetaValue, 1)
+	var records int
+	for range d.Stream() {
+		records++
+	}
+	if records != 4 || d.Err() != ErrMaxValues {
+		t.Fatalf("got %d records, %v, want four complete records and ErrMaxValues", records, d.Err())
+	}
+}
+
+func TestDecoderMaxValuesStopsScanner(t *testing.T) {
+	// The scanner must finish even with another chunk ready to deliver.
+	synctest.Test(t, func(t *testing.T) {
+		input := `{"id":1}` + strings.Repeat(" ", chunk)
+		d := NewDecoder(mkReader(input), 0).MaxValues(1)
+		for range d.Stream() {
+			t.Error("unexpected partial object")
+		}
+		if err := d.Err(); err != ErrMaxValues {
+			t.Fatalf("got %v, want ErrMaxValues", err)
+		}
+	})
+}
+
+func TestKVSMarshalJSON(t *testing.T) {
+	kvs := KVS{
+		{Key: "z", Value: KVS{{Key: "a\"b\\c\n", Value: []any{true, 1.5, "<x>"}}}},
+		{Key: "a", Value: []any{nil, []any{KVS{{Key: "名字", Value: "雪"}}}, []any{}, []any(nil)}},
+		{Key: "z", Value: KVS(nil)},
+	}
+	const want = `{"z":{"a\"b\\c\n":[true,1.5,"\u003cx\u003e"]},"a":[null,[{"名字":"雪"}],[],null],"z":{}}`
+	got, err := json.Marshal(kvs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+func TestKVSMarshalJSONError(t *testing.T) {
+	kvs := KVS{{Key: "readings", Value: []any{1, KVS{{Key: "value", Value: math.NaN()}}}}}
+	if got, err := kvs.MarshalJSON(); err == nil || got != nil {
+		t.Fatalf("expected an error and no partial JSON, got %s, %v", got, err)
+	}
+}
+
+func TestKVSMarshalJSONAllocations(t *testing.T) {
+	// Compare the same number of keys, allowing for buffer growth but
+	// not a fresh output buffer for each nested object.
+	const levels = 16
+	var flat, nested KVS
+	for range levels {
+		flat = append(flat, KV{Key: "item", Value: nil})
+		nested = KVS{{Key: "item", Value: []any{nested}}}
+	}
+	allocs := func(kvs KVS) float64 {
+		return testing.AllocsPerRun(50, func() {
+			if _, err := kvs.MarshalJSON(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if base, got := allocs(flat), allocs(nested); got > base+levels/2 {
+		t.Fatalf("nested object used %.0f allocations, flat object used %.0f", got, base)
 	}
 }

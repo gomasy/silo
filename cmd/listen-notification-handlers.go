@@ -19,7 +19,9 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
@@ -33,8 +35,83 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
+// Publishers send without blocking. Allow a short burst per host for each
+// listener, independent of the server's request concurrency.
+const listenEventsPerHost = 256
+
+func newListenEventChannel() chan event.Event {
+	return make(chan event.Event, listenEventsPerHost)
+}
+
+func newListenMergeChannel(hosts int) chan []byte {
+	return make(chan []byte, listenEventsPerHost*hosts)
+}
+
+func newListenFilter(bucket string, rules event.RulesMap) func(event.Event) bool {
+	return func(ev event.Event) bool {
+		if bucket != "" && ev.S3.Bucket.Name != bucket {
+			return false
+		}
+		return rules.MatchSimple(ev.EventName, ev.S3.Object.Key)
+	}
+}
+
+// The SDK starts its listener asynchronously. A mirror must know when the
+// source is subscribed before it inventories either side. Keep this opt-in:
+// ordinary watchers can still observe the available nodes during an outage.
+const (
+	mirrorListenHeader = "X-Silo-Mirror-Listen"
+	mirrorListenReady  = "ready-v1"
+	mirrorRescanHeader = "X-Silo-Mirror-Rescan"
+	mirrorRescanPeer   = "peer-v1"
+)
+
+func waitForListenPeers(ctx context.Context, ready <-chan struct{}, peers int) bool {
+	if peers == 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range peers {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// A server-wide listener receives local and peer records in the same frame
+// format. Check every bucket before forwarding the original frame intact.
+// Reevaluate policy on each frame since a stream can stay open indefinitely.
+func allowListenNotification(ctx context.Context, r *http.Request, data []byte) bool {
+	var frame struct {
+		Records []struct {
+			S3 struct {
+				Bucket struct {
+					Name string `json:"name"`
+				} `json:"bucket"`
+			} `json:"s3"`
+		}
+	}
+	if err := json.Unmarshal(data, &frame); err != nil || len(frame.Records) == 0 {
+		return false
+	}
+	for _, record := range frame.Records {
+		bucket := record.S3.Bucket.Name
+		if bucket == "" || authorizeTargetWithTags(ctx, r, policy.ListenNotificationAction, bucket, "", "", "", nil) != ErrNone {
+			return false
+		}
+	}
+	return true
+}
+
 func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r *http.Request) {
-	ctx := newContext(r, w, "ListenNotification")
+	ctx, cancel := context.WithCancel(newContext(r, w, "ListenNotification"))
+	defer cancel()
 
 	defer logger.AuditLog(ctx, w, r, mustGetClaimsFromToken(r))
 
@@ -48,19 +125,16 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 	vars := mux.Vars(r)
 	bucketName := vars["bucket"]
 
+	var action policy.Action = policy.ListenBucketNotificationAction
 	if bucketName == "" {
-		if s3Error := checkRequestAuthType(ctx, r, policy.ListenNotificationAction, bucketName, ""); s3Error != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
-			return
-		}
-	} else {
-		if s3Error := checkRequestAuthType(ctx, r, policy.ListenBucketNotificationAction, bucketName, ""); s3Error != ErrNone {
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
-			return
-		}
+		action = policy.ListenNotificationAction
+	}
+	if s3Error := checkRequestAuthType(ctx, r, action, bucketName, ""); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+		return
 	}
 
-	values := r.Form
+	values := maps.Clone(r.Form)
 
 	var prefix string
 	if len(values[peerRESTListenPrefix]) > 1 {
@@ -117,10 +191,8 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 
 	setEventStreamHeaders(w)
 
-	// Listen Publisher and peer-listen-client uses nonblocking send and hence does not wait for slow receivers.
-	// Use buffered channel to take care of burst sends or slow w.Write()
-	mergeCh := make(chan []byte, globalAPIConfig.getRequestsPoolCapacity()*len(globalEndpoints.Hostnames()))
-	localCh := make(chan event.Event, globalAPIConfig.getRequestsPoolCapacity())
+	mergeCh := newListenMergeChannel(len(globalEndpoints.Hostnames()))
+	localCh := newListenEventChannel()
 
 	// Convert local messages to JSON and send to mergeCh
 	go func() {
@@ -136,7 +208,15 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 					bugLogIf(ctx, err, "event: Encode failed")
 					continue
 				}
-				mergeCh <- append(grid.GetByteBuffer()[:0], buf.Bytes()...)
+				data := grid.GetByteBuffer()
+				data = append(data[:0], buf.Bytes()...)
+				select {
+				case mergeCh <- data:
+				case <-ctx.Done():
+					grid.PutByteBuffer(data)
+					grid.PutByteBuffer(buf.Bytes())
+					return
+				}
 			case <-ctx.Done():
 				grid.PutByteBuffer(buf.Bytes())
 				return
@@ -144,14 +224,7 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		}
 	}()
 	peers, _ := newPeerRestClients(globalEndpoints)
-	err := globalHTTPListen.Subscribe(mask, localCh, ctx.Done(), func(ev event.Event) bool {
-		if ev.S3.Bucket.Name != "" && bucketName != "" {
-			if ev.S3.Bucket.Name != bucketName {
-				return false
-			}
-		}
-		return rulesMap.MatchSimple(ev.EventName, ev.S3.Object.Key)
-	})
+	err := globalHTTPListen.Subscribe(mask, localCh, ctx.Done(), newListenFilter(bucketName, rulesMap))
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
@@ -159,13 +232,6 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 	if bucketName != "" {
 		values.Set(peerRESTListenBucket, bucketName)
 	}
-	for _, peer := range peers {
-		if peer == nil {
-			continue
-		}
-		peer.Listen(ctx, mergeCh, values)
-	}
-
 	var (
 		emptyEventTicker <-chan time.Time
 		keepAliveTicker  <-chan time.Time
@@ -191,19 +257,81 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 		keepAliveTicker = t.C
 	}
 
+	// The private grid request flag must not come from the public query.
+	values.Del(peerRESTListenReady)
+	peerCtx := ctx
+	var endStream context.CancelFunc
+	var ready chan struct{}
+	if r.Header.Get(mirrorListenHeader) == mirrorListenReady {
+		ready = make(chan struct{}, len(peers))
+		values.Set(peerRESTListenReady, mirrorListenReady)
+		// Only clients that can rescan on EOF should lose an established
+		// stream when one of its remote subscriptions ends.
+		if r.Header.Get(mirrorRescanHeader) == mirrorRescanPeer {
+			peerCtx, endStream = context.WithCancel(ctx)
+			defer endStream()
+		}
+	}
+	for _, peer := range peers {
+		if peer != nil {
+			peer.Listen(peerCtx, mergeCh, values, ready, endStream)
+		}
+	}
+
 	enc := json.NewEncoder(w)
+	if ready != nil {
+		if !waitForListenPeers(peerCtx, ready, len(peers)) {
+			if ctx.Err() == nil {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrSlowDown), r.URL)
+			}
+			return
+		}
+		// Flush the existing empty heartbeat immediately. No object event
+		// is synthesized and the normal periodic ping cadence is unchanged.
+		if endStream != nil {
+			w.Header().Set(mirrorRescanHeader, mirrorRescanPeer)
+		}
+		w.Header().Set(mirrorListenHeader, mirrorListenReady)
+		if err := enc.Encode(struct{ Records []event.Event }{}); err != nil {
+			return
+		}
+		xhttp.Flush(w)
+	}
+
+	// Keep refreshed credentials local to the policy checks. Peer goroutines
+	// and the audit log share the original request context.
+	info := logger.GetReqInfo(ctx)
+	listener := &logger.ReqInfo{Cred: info.Cred, Owner: info.Owner, BucketName: bucketName}
+	authCtx := logger.SetReqInfo(ctx, listener)
+	// The client's ping interval can be arbitrarily long.
+	authTicker := time.NewTicker(time.Second)
+	defer authTicker.Stop()
 	for {
 		select {
+		case <-authTicker.C:
+			if info.Cred.AccessKey != "" {
+				cred, owner, code := streamCredential(r, info.Cred)
+				if code != ErrNone {
+					return
+				}
+				listener.Cred, listener.Owner = cred, owner
+			}
+			if authorizeRequest(authCtx, r, action) != ErrNone {
+				return
+			}
 		case ev := <-mergeCh:
-			_, err := w.Write(ev)
-			if err != nil {
+			var writeErr error
+			if bucketName != "" || allowListenNotification(authCtx, r, ev) {
+				_, writeErr = w.Write(ev)
+			}
+			grid.PutByteBuffer(ev)
+			if writeErr != nil {
 				return
 			}
 			if len(mergeCh) == 0 {
 				// Flush if nothing is queued
 				xhttp.Flush(w)
 			}
-			grid.PutByteBuffer(ev)
 		case <-emptyEventTicker:
 			if err := enc.Encode(struct{ Records []event.Event }{}); err != nil {
 				return
@@ -214,7 +342,7 @@ func (api objectAPIHandlers) ListenNotificationHandler(w http.ResponseWriter, r 
 				return
 			}
 			xhttp.Flush(w)
-		case <-ctx.Done():
+		case <-peerCtx.Done():
 			return
 		}
 	}

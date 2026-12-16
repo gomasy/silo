@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -74,6 +75,31 @@ func setFederatedWriteTime(w http.ResponseWriter, r *http.Request, modified time
 	}
 }
 
+// parseCopySource decodes the source once for policy checks and the object read.
+// Keep the raw path on parse errors for the usual source validation.
+func parseCopySource(r *http.Request) (path, versionID string) {
+	path = r.Header.Get(xhttp.AmzCopySource)
+	if u, err := url.Parse(path); err == nil {
+		return u.Path, strings.TrimSpace(u.Query().Get(xhttp.VersionID))
+	}
+	return path, ""
+}
+
+// checkCopySource validates the decoded source for CopyObject and UploadPartCopy.
+// The request URL only identifies the destination bucket.
+func checkCopySource(bucket, object string) APIErrorCode {
+	if bucket == "" || object == "" {
+		return ErrInvalidCopySource
+	}
+	if isMinioMetaBucketName(bucket) || isMinioReservedBucket(bucket) {
+		return ErrAllAccessDisabled
+	}
+	if hasReservedDirSuffix(object) {
+		return ErrInvalidCopySource
+	}
+	return ErrNone
+}
+
 // Validates the preconditions for CopyObjectPart, returns true if CopyObjectPart
 // operation should not proceed. Preconditions supported are:
 //
@@ -93,7 +119,6 @@ func checkCopyObjectPartPreconditions(ctx context.Context, w http.ResponseWriter
 //	x-amz-copy-source-if-match
 //	x-amz-copy-source-if-none-match
 func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo) bool {
-	// Return false for methods other than GET and HEAD.
 	if r.Method != http.MethodPut {
 		return false
 	}
@@ -130,10 +155,11 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 		}
 	}
 
-	// x-amz-copy-source-if-unmodified-since : Return the object only if it has not been
-	// modified since the specified time, otherwise return a 412 (precondition failed).
+	// For both CopyObject and UploadPartCopy, a matching source ETag takes
+	// precedence over If-Unmodified-Since. A mismatch still fails below.
+	ifMatchETagHeader := r.Header.Get(xhttp.AmzCopySourceIfMatch)
 	ifUnmodifiedSinceHeader := r.Header.Get(xhttp.AmzCopySourceIfUnmodifiedSince)
-	if ifUnmodifiedSinceHeader != "" {
+	if ifUnmodifiedSinceHeader != "" && ifMatchETagHeader == "" {
 		if givenTime, err := amztime.ParseHeader(ifUnmodifiedSinceHeader); err == nil {
 			if ifModifiedSince(objInfo.ModTime, givenTime) {
 				// If the object is modified since the specified time.
@@ -146,7 +172,6 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 
 	// x-amz-copy-source-if-match : Return the object only if its entity tag (ETag) is the
 	// same as the one specified; otherwise return a 412 (precondition failed).
-	ifMatchETagHeader := r.Header.Get(xhttp.AmzCopySourceIfMatch)
 	if ifMatchETagHeader != "" {
 		if !isETagEqual(objInfo.ETag, ifMatchETagHeader) {
 			// If the object ETag does not match with the specified ETag.
@@ -156,8 +181,7 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 		}
 	}
 
-	// If-None-Match : Return the object only if its entity tag (ETag) is different from the
-	// one specified otherwise, return a 304 (not modified).
+	// x-amz-copy-source-if-none-match fails with 412 when the ETag matches.
 	ifNoneMatchETagHeader := r.Header.Get(xhttp.AmzCopySourceIfNoneMatch)
 	if ifNoneMatchETagHeader != "" {
 		if isETagEqual(objInfo.ETag, ifNoneMatchETagHeader) {
@@ -171,13 +195,10 @@ func checkCopyObjectPreconditions(ctx context.Context, w http.ResponseWriter, r 
 	return false
 }
 
-// Validates the preconditions. Returns true if PUT operation should not proceed.
-// Preconditions supported are:
-//
-//	x-minio-source-mtime
-//	x-minio-source-etag
+// checkPreconditionsPUT reports whether a PUT or POST must stop. A writer
+// may lack read permission on the destination, so a failed precondition
+// must not return the stored object's ETag or Last-Modified header.
 func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.Request, objInfo ObjectInfo, opts ObjectOptions) bool {
-	// Return false for methods other than PUT.
 	if r.Method != http.MethodPut && r.Method != http.MethodPost {
 		return false
 	}
@@ -193,41 +214,14 @@ func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.R
 		return false
 	}
 
-	// Headers to be set of object content is not going to be written to the client.
-	writeHeaders := func() {
-		// set common headers
-		setCommonHeaders(w)
-
-		// set object-related metadata headers
-		w.Header().Set(xhttp.LastModified, objInfo.ModTime.UTC().Format(http.TimeFormat))
-
-		if objInfo.ETag != "" {
-			w.Header()[xhttp.ETag] = []string{"\"" + objInfo.ETag + "\""}
-		}
+	if match := r.Header.Get(xhttp.IfMatch); match != "" && !isETagEqual(objInfo.ETag, match) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+		return true
 	}
 
-	// If-Match : Return the object only if its entity tag (ETag) is the same as the one specified;
-	// otherwise return a 412 (precondition failed).
-	ifMatchETagHeader := r.Header.Get(xhttp.IfMatch)
-	if ifMatchETagHeader != "" {
-		if !isETagEqual(objInfo.ETag, ifMatchETagHeader) {
-			// If the object ETag does not match with the specified ETag.
-			writeHeaders()
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
-			return true
-		}
-	}
-
-	// If-None-Match : Return the object only if its entity tag (ETag) is different from the
-	// one specified otherwise, return a 304 (not modified).
-	ifNoneMatchETagHeader := r.Header.Get(xhttp.IfNoneMatch)
-	if ifNoneMatchETagHeader != "" {
-		if isETagEqual(objInfo.ETag, ifNoneMatchETagHeader) {
-			// If the object ETag matches with the specified ETag.
-			writeHeaders()
-			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
-			return true
-		}
+	if noneMatch := r.Header.Get(xhttp.IfNoneMatch); noneMatch != "" && isETagEqual(objInfo.ETag, noneMatch) {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
+		return true
 	}
 
 	etagMatch := opts.PreserveETag != "" && isETagEqual(objInfo.ETag, opts.PreserveETag)
@@ -244,7 +238,6 @@ func checkPreconditionsPUT(ctx context.Context, w http.ResponseWriter, r *http.R
 	// Keep client preconditions above; relax only the internal duplicate check.
 	newerTags := isReplicaTrusted(r.Context()) && olderThan(objInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp], opts.ReplicationSourceTaggingTimestamp)
 	if etagMatch && vidMatch && !ssecReplica && !newerTags {
-		writeHeaders()
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrPreconditionFailed), r.URL)
 		return true
 	}

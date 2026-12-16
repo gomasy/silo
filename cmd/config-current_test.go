@@ -25,13 +25,17 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/IBM/sarama"
 	"github.com/minio/minio/internal/config"
+	xldap "github.com/minio/minio/internal/config/identity/ldap"
+	"github.com/minio/minio/internal/config/identity/openid"
 	"github.com/minio/minio/internal/logger"
 	httpTarget "github.com/minio/minio/internal/logger/target/http"
 	types "github.com/minio/minio/internal/logger/target/loggertypes"
@@ -298,4 +302,205 @@ func TestServerConfig(t *testing.T) {
 	if err := loadConfig(objLayer, nil); err != nil {
 		t.Fatalf("Unable to initialize from updated config file %s", err)
 	}
+}
+
+func TestServerConfigOpenIDStorage(t *testing.T) {
+	const subSys = config.IdentityOpenIDSubSys
+	ctx := t.Context()
+	obj := newServerConfigTestStore(t)
+	defaults := openid.DefaultKVS.Clone()
+	readDisk := func() config.Config {
+		t.Helper()
+		data, err := readConfig(ctx, obj, path.Join(minioConfigPrefix, minioConfigFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var disk config.Config
+		if err := json.Unmarshal(data, &disk); err != nil {
+			t.Fatal(err)
+		}
+		return disk
+	}
+	cfg, err := readConfigWithoutMigrate(ctx, obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := readDisk()
+	for _, key := range []string{openid.UserIDClaim, openid.UserReadableClaim} {
+		if _, ok := fresh[subSys][config.Default].Lookup(key); ok {
+			t.Errorf("fresh config saved %s", key)
+		}
+	}
+	if _, err := cfg.SetKVS(subSys+":work enable=off user_id_claim=preferred_username comment=keep", config.DefaultKVS); err != nil {
+		t.Fatal(err)
+	}
+	cfg[subSys]["other"] = config.KVS{{Key: openid.UserIDClaim}, {Key: openid.UserReadableClaim, Value: " "}}
+	for range 2 {
+		if err := saveServerConfig(ctx, obj, cfg); err != nil {
+			t.Fatal(err)
+		}
+		disk := readDisk()
+		loaded, err := readServerConfig(ctx, obj, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ target, key, want string }{
+			{config.Default, openid.UserIDClaim, ""},
+			{config.Default, openid.UserReadableClaim, ""},
+			{"work", openid.UserIDClaim, "preferred_username"},
+			{"work", openid.UserReadableClaim, ""},
+			{"work", config.Comment, "keep"},
+			{"other", openid.UserIDClaim, ""},
+			{"other", openid.UserReadableClaim, " "},
+		} {
+			if got, ok := disk[subSys][tc.target].Lookup(tc.key); ok != (tc.want != "") || got != tc.want {
+				t.Errorf("%s/%s on disk = (%q, %t), want %q with empty defaults omitted", tc.target, tc.key, got, ok, tc.want)
+			}
+			for _, live := range []config.Config{cfg, loaded} {
+				if got, ok := live[subSys][tc.target].Lookup(tc.key); !ok || got != tc.want {
+					t.Errorf("%s/%s in memory = (%q, %t), want %q", tc.target, tc.key, got, ok, tc.want)
+				}
+			}
+		}
+		if !reflect.DeepEqual(openid.DefaultKVS, defaults) {
+			t.Fatal("storage projection mutated the registered OpenID defaults")
+		}
+		cfg = loaded
+	}
+}
+
+func TestServerConfigOpenIDTargetIsolation(t *testing.T) {
+	const subSys = config.IdentityOpenIDSubSys
+	cfg := config.Config{
+		subSys: {
+			config.Default: {{Key: openid.UserIDClaim, Value: "sub"}, {Key: openid.UserReadableClaim}},
+			"named":        {{Key: openid.UserIDClaim}, {Key: openid.UserReadableClaim}},
+			"duplicate":    {{Key: openid.UserReadableClaim}, {Key: openid.UserReadableClaim, Value: "name"}},
+			"reversed":     {{Key: openid.UserReadableClaim, Value: "name"}, {Key: openid.UserReadableClaim}},
+		},
+		"other": {config.Default: {{Key: openid.UserReadableClaim}}},
+	}
+	want := config.Config{
+		subSys: {
+			config.Default: {{Key: openid.UserIDClaim, Value: "sub"}},
+			"named":        {{Key: openid.UserIDClaim}},
+			"duplicate":    {{Key: openid.UserReadableClaim}, {Key: openid.UserReadableClaim, Value: "name"}},
+			"reversed":     {{Key: openid.UserReadableClaim, Value: "name"}, {Key: openid.UserReadableClaim}},
+		},
+		"other": {config.Default: {{Key: openid.UserReadableClaim}}},
+	}
+	got := serverConfigForStorage(cfg)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected storage projection: %#v", got)
+	}
+	// Older readers can fill missing named keys from the configured default target.
+	if v, ok := got.Merge()[subSys]["named"].Lookup(openid.UserIDClaim); !ok || v != "" {
+		t.Fatal("named target inherited the default target's user ID claim")
+	}
+}
+
+func TestServerConfigLDAPProxyStorage(t *testing.T) {
+	const key = xldap.STSTrustedProxies
+	for _, value := range []string{"", "192.0.2.8/32,2001:db8::/64", " "} {
+		t.Run("proxy="+value, func(t *testing.T) {
+			cfg := newServerConfig()
+			targets := cfg[config.IdentityLDAPSubSys]
+			kvs := targets[config.Default].Clone()
+			kvs.Set(key, value)
+			kvs.Set(config.Comment, "keep")
+			targets[config.Default] = kvs
+			for range 2 {
+				encoded, err := json.Marshal(serverConfigForStorage(cfg))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var disk config.Config
+				if err := json.Unmarshal(encoded, &disk); err != nil {
+					t.Fatal(err)
+				}
+				saved := disk[config.IdentityLDAPSubSys][config.Default]
+				if v, ok := saved.Lookup(key); ok != (value != "") || v != value || saved.Get(config.Comment) != "keep" {
+					t.Fatal("unexpected LDAP settings on disk")
+				}
+				if _, ok := disk[ldapProxyStorage]; ok {
+					t.Fatal("unexpected proxy extension on disk")
+				}
+				// Released SILO merges defaults without consulting the extension.
+				if got := disk.Merge()[config.IdentityLDAPSubSys][config.Default].Get(key); got != value {
+					t.Fatalf("previous SILO would read %q, want %q", got, value)
+				}
+				live := cfg[config.IdentityLDAPSubSys][config.Default]
+				if v, ok := live.Lookup(key); !ok || v != value || live.Get(config.Comment) != "keep" {
+					t.Fatal("saving changed the in-memory LDAP settings")
+				}
+				cfg, err = readServerConfig(t.Context(), nil, encoded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := cfg[ldapProxyStorage]; ok {
+					t.Fatal("disk extension leaked into runtime config")
+				}
+				if v, ok := cfg[config.IdentityLDAPSubSys][config.Default].Lookup(key); !ok || v != value {
+					t.Fatal("reload lost LDAP proxy setting")
+				}
+			}
+		})
+	}
+}
+
+func TestServerConfigLDAPProxyDuplicate(t *testing.T) {
+	cfg := newServerConfig()
+	targets := cfg[config.IdentityLDAPSubSys]
+	targets[config.Default] = append(targets[config.Default].Clone(), config.KV{Key: xldap.STSTrustedProxies, Value: "192.0.2.8/32"})
+	saved := serverConfigForStorage(cfg)
+	if v, ok := saved[config.IdentityLDAPSubSys][config.Default].Lookup(xldap.STSTrustedProxies); !ok || v != "" {
+		t.Fatal("saving duplicate keys activated a shadowed allowlist")
+	}
+}
+
+func TestServerConfigLDAPProxyLegacyRewrite(t *testing.T) {
+	const key = xldap.STSTrustedProxies
+	const allowed = "192.0.2.7/32"
+	check := func(cfg config.Config, want string) config.Config {
+		t.Helper()
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := readServerConfig(t.Context(), nil, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := got[config.IdentityLDAPSubSys][config.Default].Lookup(key); !ok || v != want {
+			t.Fatalf("loaded proxy list %q, want %q", v, want)
+		}
+		return got
+	}
+	// Previous SILO versions stored the key in the LDAP subsystem.
+	old := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: key, Value: allowed}}}}
+	disk := serverConfigForStorage(check(old, allowed))
+	check(disk, allowed)
+
+	// Read the development format, but only ever write the released format.
+	disk = config.Config{
+		config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "keep"}}},
+		ldapProxyStorage:          {config.Default: {{Key: key, Value: allowed}}},
+	}
+	roundTrip := serverConfigForStorage(check(disk, allowed))
+	if got := roundTrip[config.IdentityLDAPSubSys][config.Default].Get(key); got != allowed {
+		t.Fatalf("proxy list after rewrite = %q", got)
+	}
+	// A writer with no explicit proxy list keeps its own LDAP changes.
+	legacy := config.Config{config.IdentityLDAPSubSys: {config.Default: {{Key: config.Comment, Value: "changed"}}}}
+	if got := check(legacy, ""); got[config.IdentityLDAPSubSys][config.Default].Get(config.Comment) != "changed" {
+		t.Fatal("lost legacy LDAP change")
+	}
+	// Neither a stale extension next to an explicit reset, nor an ambiguous
+	// extension may enable forwarded headers.
+	legacy[ldapProxyStorage] = disk[ldapProxyStorage]
+	legacy[config.IdentityLDAPSubSys][config.Default] = config.KVS{{Key: key}}
+	check(legacy, "")
+	check(serverConfigForStorage(legacy), "")
+	disk[ldapProxyStorage][config.Default] = append(disk[ldapProxyStorage][config.Default], config.KV{Key: key})
+	check(disk, "")
 }

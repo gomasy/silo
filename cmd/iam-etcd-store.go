@@ -234,19 +234,28 @@ func (ies *IAMEtcdStore) loadPolicyDocs(ctx context.Context, m map[string]Policy
 }
 
 func (ies *IAMEtcdStore) getUserKV(ctx context.Context, userkv *mvccpb.KeyValue, userType IAMUserType, m map[string]UserIdentity, basePrefix string) error {
+	// Keep the original spelling until the name has been validated.
+	key := string(userkv.Key)
+	relative, inPrefix := strings.CutPrefix(key, basePrefix)
+	user, isIdentity := strings.CutSuffix(relative, SlashSeparator+iamIdentityFile)
+	if !inPrefix || !isIdentity || !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	var u UserIdentity
-	err := ies.decodeIAMConfig(ctx, &u, userkv.Value, string(userkv.Key))
+	err := ies.decodeIAMConfig(ctx, &u, userkv.Value, key)
 	if err != nil {
 		if err == errConfigNotFound {
 			return errNoSuchUser
 		}
 		return err
 	}
-	user := extractPathPrefixAndSuffix(string(userkv.Key), basePrefix, path.Base(string(userkv.Key)))
 	return ies.addUser(ctx, user, userType, u, m)
 }
 
 func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMUserType, u UserIdentity, m map[string]UserIdentity) error {
+	if !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	if u.Deleted {
 		if userType == stsUser && !u.ExpiresAt.IsZero() && UTCNow().After(u.ExpiresAt) {
 			bestEffortIAMExpiration(ctx, ies, getUserIdentityPath(user, userType))
@@ -257,8 +266,8 @@ func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMU
 		bestEffortIAMExpiration(ctx, ies, getUserIdentityPath(user, userType))
 		return nil
 	}
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = user
+	if !u.bindAccessKey(user) {
+		return errNoSuchUser
 	}
 	if u.Credentials.SessionToken != "" {
 		jwtClaims, err := extractJWTClaims(u)
@@ -283,6 +292,9 @@ func (ies *IAMEtcdStore) addUser(ctx context.Context, user string, userType IAMU
 }
 
 func (ies *IAMEtcdStore) loadSecretKey(ctx context.Context, user string, userType IAMUserType) (string, error) {
+	if !isCanonicalIAMAccessKey(user) {
+		return "", errNoSuchUser
+	}
 	var u UserIdentity
 	err := ies.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -291,13 +303,16 @@ func (ies *IAMEtcdStore) loadSecretKey(ctx context.Context, user string, userTyp
 		}
 		return "", err
 	}
-	if u.Deleted {
+	if u.Deleted || !u.bindAccessKey(user) {
 		return "", errNoSuchUser
 	}
 	return u.Credentials.SecretKey, nil
 }
 
 func (ies *IAMEtcdStore) loadUser(ctx context.Context, user string, userType IAMUserType, m map[string]UserIdentity) error {
+	if !isCanonicalIAMAccessKey(user) {
+		return errNoSuchUser
+	}
 	var u UserIdentity
 	err := ies.loadIAMConfig(ctx, &u, getUserIdentityPath(user, userType))
 	if err != nil {
@@ -451,48 +466,31 @@ func (ies *IAMEtcdStore) watch(ctx context.Context, keyPath string) <-chan iamWa
 	// go routine to read events from the etcd watch channel and send them
 	// down `ch`
 	go func() {
-		for {
-		outerLoop:
-			watchCh := ies.client.Watch(ctx,
-				keyPath, etcd.WithPrefix(), etcd.WithKeysOnly())
-
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case watchResp, ok := <-watchCh:
-					if !ok {
-						time.Sleep(1 * time.Second)
-						// Upon an error on watch channel
-						// re-init the watch channel.
-						goto outerLoop
+		defer close(ch)
+		for ctx.Err() == nil {
+			watchCh := ies.client.Watch(ctx, keyPath, etcd.WithPrefix(), etcd.WithKeysOnly())
+			for watchResp := range watchCh {
+				if err := watchResp.Err(); err != nil {
+					iamLogIf(ctx, err)
+					break
+				}
+				for _, event := range watchResp.Events {
+					created := event.IsModify() || event.IsCreate()
+					if !created && event.Type != etcd.EventTypeDelete {
+						continue
 					}
-					if err := watchResp.Err(); err != nil {
-						iamLogIf(ctx, err)
-						// log and retry.
-						time.Sleep(1 * time.Second)
-						// Upon an error on watch channel
-						// re-init the watch channel.
-						goto outerLoop
-					}
-					for _, event := range watchResp.Events {
-						isCreateEvent := event.IsModify() || event.IsCreate()
-						isDeleteEvent := event.Type == etcd.EventTypeDelete
-
-						switch {
-						case isCreateEvent:
-							ch <- iamWatchEvent{
-								isCreated: true,
-								keyPath:   string(event.Kv.Key),
-							}
-						case isDeleteEvent:
-							ch <- iamWatchEvent{
-								isCreated: false,
-								keyPath:   string(event.Kv.Key),
-							}
-						}
+					select {
+					case ch <- iamWatchEvent{isCreated: created, keyPath: string(event.Kv.Key)}:
+					case <-ctx.Done():
+						return
 					}
 				}
+			}
+			// Reconnect after a watch failure unless the store is shutting down.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
 			}
 		}
 	}()

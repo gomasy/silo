@@ -148,10 +148,8 @@ func isValidRegion(reqRegion string, confRegion string) bool {
 func checkKeyValid(r *http.Request, accessKey string) (auth.Credentials, bool, APIErrorCode) {
 	cred := globalActiveCred
 	if cred.AccessKey != accessKey {
-		if !globalIAMSys.Initialized() {
-			// Check if server has initialized, then only proceed
-			// to check for IAM users otherwise its okay for clients
-			// to retry with 503 errors when server is coming up.
+		// Let clients retry until the first IAM load makes group policies available.
+		if !globalIAMSys.Ready() {
 			return auth.Credentials{}, false, ErrIAMNotInitialized
 		}
 
@@ -197,6 +195,19 @@ func sumHMAC(key []byte, data []byte) []byte {
 	return hash.Sum(nil)
 }
 
+// SigV2 and SigV4 join repeated values with commas, but the handlers read
+// these headers with Header.Get. Require a single field when present and
+// preserve any commas within its value.
+func checkSingleValueHeaders(headers http.Header) APIErrorCode {
+	if len(headers.Values(xhttp.AmzCopySource)) > 1 {
+		return ErrInvalidCopySource
+	}
+	if len(headers.Values(xhttp.MinIOSnowballPrefix)) > 1 {
+		return ErrInvalidRequest
+	}
+	return ErrNone
+}
+
 // extractSignedHeaders extract signed headers from Authorization header
 func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header, APIErrorCode) {
 	reqHeaders := r.Header
@@ -206,26 +217,33 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 	if !slices.Contains(signedHeaders, "host") {
 		return nil, ErrUnsignedHeaders
 	}
+	if code := checkSingleValueHeaders(reqHeaders); code != ErrNone {
+		return nil, code
+	}
 	extractedSignedHeaders := make(http.Header)
 	for _, header := range signedHeaders {
-		// `host` will not be found in the headers, can be found in r.Host.
-		// but its always necessary that the list of signed headers containing host in it.
-		val, ok := reqHeaders[http.CanonicalHeaderKey(header)]
+		key := http.CanonicalHeaderKey(header)
+		// Sign the authority used for routing, even when a header or query
+		// parameter is also named Host.
+		if key == "Host" {
+			extractedSignedHeaders.Set(key, r.Host)
+			continue
+		}
+		val, ok := reqHeaders[key]
 		if ok {
-			// Canonicalization comma-joins repeated header fields, so a signature
-			// over the single value "/src/a,tail" also verifies a request carrying
-			// ["/src/a", "tail"]. The copy handlers read only Header.Get, so that
-			// rewrite would copy a different source than the one signed. Reject a
-			// repeated x-amz-copy-source; a single value may still contain commas.
-			if len(val) > 1 && strings.EqualFold(header, strings.ToLower(xhttp.AmzCopySource)) {
-				return nil, ErrInvalidCopySource
+			// Handlers read the original values. Reject surrounding whitespace
+			// that signV4TrimAll would omit from each signed header value.
+			for _, v := range val {
+				if strings.TrimSpace(v) != v {
+					return nil, ErrSignatureDoesNotMatch
+				}
 			}
 		} else {
 			// try to set headers from Query String
 			val, ok = reqQueries[header]
 		}
 		if ok {
-			extractedSignedHeaders[http.CanonicalHeaderKey(header)] = val
+			extractedSignedHeaders[key] = val
 			continue
 		}
 		switch header {
@@ -247,12 +265,8 @@ func extractSignedHeaders(signedHeaders []string, r *http.Request) (http.Header,
 			// Adding a *TODO* to remove this later when Golang server
 			// doesn't filter out the 'Expect' header.
 			extractedSignedHeaders.Set(header, "100-continue")
-		case "host":
-			// Go http server removes "host" from Request.Header
-			extractedSignedHeaders.Set(header, r.Host)
 		case "transfer-encoding":
-			// Go http server removes "host" from Request.Header
-			extractedSignedHeaders[http.CanonicalHeaderKey(header)] = r.TransferEncoding
+			extractedSignedHeaders[key] = r.TransferEncoding
 		case "content-length":
 			// Signature-V4 spec excludes Content-Length from signed headers list for signature calculation.
 			// But some clients deviate from this rule. Hence we consider Content-Length for signature
@@ -282,13 +296,16 @@ func signV4TrimAll(input string) string {
 // presigned PUT grant could be turned into a server-side copy that reads any
 // object the signing key can reach.
 //
+// The force-delete header also changes the scope of a delete and must be
+// signed for both regular and presigned requests.
+//
 // Only headers actually sent by the client are inspected. Server-synthesized
 // x-amz-* headers (e.g. x-amz-tagging derived from a request body) are set
 // after signature verification and therefore never reach this walk.
 func checkUnsignedHeaders(signedHeadersMap http.Header, r *http.Request) APIErrorCode {
 	// check headers that arrived on the request
 	for k := range r.Header {
-		if !stringsHasPrefixFold(k, "X-Amz-") {
+		if !stringsHasPrefixFold(k, "X-Amz-") && !strings.EqualFold(k, xhttp.MinIOForceDelete) {
 			continue
 		}
 		// X-Amz-Content-Sha256 carries the payload hash, not an operation or

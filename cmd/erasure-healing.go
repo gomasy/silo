@@ -388,18 +388,17 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		}
 		return er.failHealResult(FileInfo{}, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
 	}
+	if quorumETag == "" {
+		if err := checkObjectGenerationQuorum(latestMeta, partsMetadata, errs); err != nil {
+			return er.failHealResult(latestMeta, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
+		}
+	}
 	var digests []healDigest
 	if quorumETag != "" {
 		refMeta := latestMeta
 		latestMeta, digests, err = healETagQuorum(refMeta, partsMetadata, errs)
 		if err != nil {
 			return er.failHealResult(refMeta, storageDisks, storageEndpoints, errs, nil, err, bucket, object, versionID), err
-		}
-		if !latestMeta.InlineData() {
-			// RenameData replaces the destination data directory before
-			// committing xl.meta. Keep every live source intact if that rename
-			// fails, including when exactly a read quorum remains.
-			latestMeta.DataDir = mustGetUUID()
 		}
 	}
 	// The restore fields fence native restores and restored-copy cleanup.
@@ -416,6 +415,23 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 
 	dataErrsByDisk, dataErrsByPart := checkObjectWithAllParts(ctx, onlineDisks, partsMetadata,
 		errs, latestMeta, filterDisksByETag, bucket, object, scanMode)
+
+	// Keep verified external parts in part files on repaired drives. A
+	// missing inline payload alone is insufficient to change the layout.
+	if latestMeta.Size > 0 && len(latestMeta.Data) == 0 && latestMeta.InlineData() {
+		for i, parts := range dataErrsByDisk {
+			if len(partsMetadata[i].Data) == 0 && slices.Contains(parts, checkPartSuccess) {
+				latestMeta.Metadata = cloneMetadataForDataWrite(latestMeta.Metadata)
+				break
+			}
+		}
+	}
+	if filterDisksByETag && !latestMeta.InlineData() {
+		// RenameData replaces the destination data directory before
+		// committing xl.meta. Keep every live source intact if that rename
+		// fails, including when exactly a read quorum remains.
+		latestMeta.DataDir = mustGetUUID()
+	}
 
 	var erasure Erasure
 	if !latestMeta.Deleted && !latestMeta.IsRemote() {
@@ -745,17 +761,20 @@ func (er *erasureObjects) healObject(ctx context.Context, bucket string, object 
 		// Attempt a rename now from healed data to final location.
 		partsMetadata[i].SetHealing()
 
-		if _, err = disk.RenameData(ctx, minioMetaTmpBucket, tmpID, partsMetadata[i], bucket, object, RenameOptions{}); err != nil {
+		resp, err := disk.RenameData(ctx, minioMetaTmpBucket, tmpID, partsMetadata[i], bucket, object, RenameOptions{RetireID: tmpID})
+		if err != nil {
+			if !errors.Is(err, errCommitMetaMissing) {
+				// Resolve an ambiguous reply against the drive after reconnection.
+				r := dataRetirement{Bucket: bucket, Object: object, ID: tmpID, VersionID: partsMetadata[i].VersionID}
+				r.addTarget(disk, retireTarget{})
+				if perr := r.persist(ctx, er.getDisks()); perr != nil {
+					storageLogIf(ctx, fmt.Errorf("saving cleanup for healed %s/%s (%s): %w", bucket, object, tmpID, perr))
+				}
+			}
 			return result, err
 		}
-
-		// - Remove any remaining parts from outdated disks from before transition.
-		if partsMetadata[i].IsRemote() {
-			rmDataDir := partsMetadata[i].DataDir
-			disk.Delete(ctx, bucket, pathJoin(encodeDirObject(object), rmDataDir), DeleteOptions{
-				Immediate: true,
-				Recursive: true,
-			})
+		if resp.OldDataDir != "" {
+			er.retireCommittedData(ctx, dataRetirement{Bucket: bucket, Object: object, ID: tmpID}, []StorageAPI{disk}, []RenameDataResp{resp}, false)
 		}
 
 		for i, v := range result.Before.Drives {

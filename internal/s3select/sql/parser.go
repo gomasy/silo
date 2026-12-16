@@ -18,6 +18,7 @@
 package sql
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/alecthomas/participle"
@@ -373,3 +374,108 @@ var (
 		participle.CaseInsensitive("Timeword"),
 	)
 )
+
+const maxNestingDepth = 256
+
+var errNestingTooDeep = fmt.Errorf("SQL expression exceeds the maximum nesting depth of %d", maxNestingDepth)
+
+// parseSelect checks the tokens before recursive parsing, then reuses them
+// for the parser. Quoted strings and identifiers are single tokens.
+// Lexical errors take precedence over the limit, then ordinary syntax errors.
+func parseSelect(s string, ast *Select) error {
+	lex, err := SQLParser.Lexer().Lex(strings.NewReader(s))
+	if err != nil {
+		return err
+	}
+	tokens, err := lexer.Upgrade(lex)
+	if err != nil {
+		return err
+	}
+	if err := checkNestingDepth(tokens); err != nil {
+		return err
+	}
+	return SQLParser.ParseFromLexer(tokens, ast)
+}
+
+// Expressions start after SELECT, WHERE, an opening delimiter or a comma,
+// and optionally after the star in CountFunc. AND, OR and prefix NOT also
+// introduce conditions. Only prefix NOT and nested groups add depth.
+// Siblings start afresh at the group's base depth.
+func checkNestingDepth(tokens *lexer.PeekingLexer) error {
+	type level struct {
+		base      int
+		negations int
+		between   bool // the next AND separates bounds of the same condition
+	}
+	var parents []level
+	var cur level
+	keyword := SQLParser.Lexer().Symbols()["Keyword"]
+	atConditionStart := false
+	for i := 0; i < tokens.Length(); i++ {
+		tok, err := tokens.Peek(i)
+		if err != nil {
+			return err
+		}
+		value := tok.Value
+		if tok.Type == keyword {
+			value = strings.ToUpper(value)
+		}
+		switch value {
+		case "(", "[":
+			if value == "[" && isPathSubscript(tokens, i) {
+				i += 2 // Skip the key or index and its closing bracket.
+				continue
+			}
+			parents = append(parents, cur)
+			cur = level{base: cur.base + cur.negations + 1}
+			atConditionStart = true
+		case ")", "]":
+			if n := len(parents); n > 0 {
+				cur = parents[n-1]
+				parents = parents[:n-1]
+			}
+			atConditionStart = false
+		case "BETWEEN":
+			cur.between = true
+		case "AND":
+			if cur.between {
+				cur.between = false
+				break
+			}
+			fallthrough
+		case "OR", ",", "SELECT", "FROM", "WHERE":
+			cur = level{base: cur.base}
+			atConditionStart = true
+		case "*":
+			// A leading star in CountFunc leaves the argument position
+			// open for an expression. Multiplication is inside an operand.
+		case "NOT":
+			if atConditionStart {
+				cur.negations++
+			}
+		default:
+			atConditionStart = false
+		}
+		if cur.base+cur.negations > maxNestingDepth {
+			return errNestingTooDeep
+		}
+	}
+	return nil
+}
+
+// isPathSubscript distinguishes the fixed-size JSONPathElement forms
+// [index] and ['key'] from a list expression starting at token i.
+func isPathSubscript(tokens *lexer.PeekingLexer, i int) bool {
+	if i == 0 || i+2 >= tokens.Length() {
+		return false
+	}
+	symbols := SQLParser.Lexer().Symbols()
+	prev, _ := tokens.Peek(i - 1)
+	if prev.Type != symbols["Ident"] && prev.Type != symbols["QuotIdent"] &&
+		prev.Value != "]" && prev.Value != ".*" && prev.Value != "[*]" {
+		return false
+	}
+	key, _ := tokens.Peek(i + 1)
+	end, _ := tokens.Peek(i + 2)
+	return (key.Type == symbols["Int"] || key.Type == symbols["LitString"]) && end.Value == "]"
+}

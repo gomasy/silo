@@ -113,7 +113,7 @@ var userMetadataKeyPrefixes = []string{
 
 // extractMetadataFromReq extracts metadata from HTTP header and HTTP queryString.
 func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[string]string, err error) {
-	metadata, err = extractMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
+	metadata, err = mergeMetadata(ctx, textproto.MIMEHeader(r.Form), textproto.MIMEHeader(r.Header))
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +125,9 @@ func extractMetadataFromReq(ctx context.Context, r *http.Request) (metadata map[
 		if value, ok := getRequestHeaderOrQueryValue(r, name); ok {
 			metadata[name] = value
 		}
+	}
+	if err := checkMetadataSize(metadata); err != nil {
+		return nil, err
 	}
 	return metadata, nil
 }
@@ -172,6 +175,19 @@ func getRequestValues(values http.Header, name, preferred string) ([]string, boo
 }
 
 func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (metadata map[string]string, err error) {
+	metadata, err = mergeMetadata(ctx, mimesHeader...)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMetadataSize(metadata); err != nil {
+		return nil, err
+	}
+	return metadata, nil
+}
+
+// mergeMetadata combines and normalizes the fields. Callers check the size
+// after resolving overrides so only the effective values count.
+func mergeMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (metadata map[string]string, err error) {
 	metadata = make(map[string]string)
 
 	for _, hdr := range mimesHeader {
@@ -216,7 +232,7 @@ func extractMetadata(ctx context.Context, mimesHeader ...textproto.MIMEHeader) (
 	return metadata, nil
 }
 
-// extractMetadata extracts metadata from map values.
+// extractMetadataFromMime adds supported fields to the caller's metadata.
 func extractMetadataFromMime(ctx context.Context, v textproto.MIMEHeader, m map[string]string) error {
 	if v == nil {
 		bugLogIf(ctx, errInvalidArgument)
@@ -279,11 +295,18 @@ func extractReplicationMetadataFromMime(ctx context.Context, v textproto.MIMEHea
 	return nil
 }
 
-// Returns access credentials in the request Authorization header.
+// getReqAccessCred follows the V2/V4 precedence of getRequestAuthType using
+// the already parsed request. A failed lookup can return a nonempty credential.
 func getReqAccessCred(r *http.Request, region string) (cred auth.Credentials) {
-	cred, _, _ = getReqAccessKeyV4(r, region, serviceS3)
-	if cred.AccessKey == "" {
-		cred, _, _ = getReqAccessKeyV2(r)
+	var code APIErrorCode
+	switch {
+	case isRequestSignatureV2(r), isRequestPresignedSignatureV2(r):
+		cred, _, code = getReqAccessKeyV2(r)
+	case isRequestSignatureV4(r), isRequestPresignedSignatureV4(r):
+		cred, _, code = getReqAccessKeyV4(r, region, serviceS3)
+	}
+	if code != ErrNone {
+		return auth.Credentials{}
 	}
 	return cred
 }
@@ -295,8 +318,12 @@ func extractReqParams(r *http.Request) map[string]string {
 	}
 
 	region := globalSite.Region()
-	cred := getReqAccessCred(r, region)
+	return extractReqParamsWithCred(r, region, getReqAccessCred(r, region))
+}
 
+// extractReqParamsWithCred also serves POST uploads, whose signer is known
+// only after verifying the form policy.
+func extractReqParamsWithCred(r *http.Request, region string, cred auth.Credentials) map[string]string {
 	principalID := cred.AccessKey
 	if cred.ParentUser != "" {
 		principalID = cred.ParentUser
@@ -369,7 +396,7 @@ func collectInternodeStats(f http.HandlerFunc) http.HandlerFunc {
 
 func collectAPIStats(api string, f http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+		resource, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 		if err != nil {
 			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
 
@@ -413,21 +440,15 @@ func getResource(path string, host string, domains []string) (string, error) {
 		return path, nil
 	}
 
-	// If virtual-host-style is enabled construct the "resource" properly.
-	xhost, err := xnet.ParseHost(host)
-	if err != nil {
+	// Validate the host, but match its original spelling just as the router does.
+	if _, err := xnet.ParseHost(host); err != nil {
 		return "", err
 	}
 
 	for _, domain := range domains {
-		if xhost.Name == minioReservedBucket+"."+domain {
-			continue
+		if bucket, ok := virtualHostBucket(host, domain); ok {
+			return SlashSeparator + pathJoin(bucket, path), nil
 		}
-		if !strings.HasSuffix(xhost.Name, "."+domain) {
-			continue
-		}
-		bucket := strings.TrimSuffix(xhost.Name, "."+domain)
-		return SlashSeparator + pathJoin(bucket, path), nil
 	}
 	return path, nil
 }

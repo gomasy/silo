@@ -21,8 +21,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/url"
 	"reflect"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,15 +34,64 @@ import (
 	"github.com/minio/minio/internal/mcontext"
 )
 
-var ldapPwdRegex = regexp.MustCompile("(^.*?)LDAPPassword=([^&]*?)(&(.*?))?$")
-
-// redact LDAP password if part of string
-func redactLDAPPwd(s string) string {
-	parts := ldapPwdRegex.FindStringSubmatch(s)
-	if len(parts) > 3 {
-		return parts[1] + "LDAPPassword=*REDACTED*" + parts[3]
+// Trace only known authorization schemes, never the credentials that follow.
+func redactTraceAuthorization(value string) string {
+	value = strings.TrimLeft(value, " \t")
+	if end := strings.IndexAny(value, " \t"); end >= 0 {
+		for _, scheme := range []string{jwtAlgorithm, signV4Algorithm, signV2Algorithm} {
+			if strings.EqualFold(value[:end], scheme) {
+				return scheme + " " + redactedText
+			}
+		}
 	}
-	return s
+	return redactedText
+}
+
+func isTraceSecretQueryKey(key string) bool {
+	name, err := url.QueryUnescape(key)
+	if err != nil {
+		return false
+	}
+	for _, secret := range []string{
+		stsLDAPPassword, stsToken, stsWebIdentityToken, stsWebIdentityAccessToken,
+		xhttp.AmzSecurityToken, xhttp.AmzSignature, xhttp.AmzSignatureV2,
+	} {
+		if strings.EqualFold(name, secret) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactTraceQuery preserves raw spelling and escaping outside masked values.
+func redactTraceQuery(raw string) string {
+	var out strings.Builder
+	copied := 0
+	for start := 0; start < len(raw); {
+		// mux recognizes names after either separator.
+		field := raw[start:]
+		if i := strings.IndexAny(field, "&;"); i >= 0 {
+			field = field[:i]
+		}
+		key, _, ok := strings.Cut(field, "=")
+		if !ok || !isTraceSecretQueryKey(key) {
+			start += len(field) + 1
+			continue
+		}
+
+		// A literal semicolon is ambiguous in a value. As in the original
+		// LDAP masking, withhold the rest of the ampersand-delimited field.
+		out.WriteString(raw[copied : start+len(key)])
+		out.WriteString("=*REDACTED*")
+		segment, _, _ := strings.Cut(raw[start:], "&")
+		copied = start + len(segment)
+		start = copied + 1
+	}
+	if copied == 0 {
+		return raw
+	}
+	out.WriteString(raw[copied:])
+	return out.String()
 }
 
 // getOpName sanitizes the operation name for mc
@@ -110,6 +159,17 @@ func httpTracerMiddleware(h http.Handler) http.Handler {
 		inputBytes := reqRecorder.Size()
 		for k, v := range reqHeaders {
 			inputBytes += len(k) + len(v)
+			switch http.CanonicalHeaderKey(k) {
+			case xhttp.Authorization:
+				for i, value := range v {
+					v[i] = redactTraceAuthorization(value)
+				}
+			case xhttp.AmzSecurityToken, xhttp.AmzServerSideEncryptionCustomerKey,
+				xhttp.AmzServerSideEncryptionCopyCustomerKey, "Cookie":
+				for i := range v {
+					v[i] = redactedText
+				}
+			}
 		}
 
 		// Calculate node name
@@ -148,7 +208,7 @@ func httpTracerMiddleware(h http.Handler) http.Handler {
 					Time:     reqStartTime,
 					Proto:    r.Proto,
 					Method:   r.Method,
-					RawQuery: redactLDAPPwd(r.URL.RawQuery),
+					RawQuery: redactTraceQuery(r.URL.RawQuery),
 					Client:   handlers.GetSourceIP(r),
 					Headers:  reqHeaders,
 					Path:     reqPath,

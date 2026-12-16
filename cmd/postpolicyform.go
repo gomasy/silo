@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/set"
 	xhttp "github.com/minio/minio/internal/http"
@@ -119,32 +120,49 @@ type PostPolicyForm struct {
 	}
 }
 
-// implemented to ensure that duplicate keys in JSON
-// are merged together into a single JSON key, also
-// to remove any extraneous JSON bodies.
-//
-// Go stdlib doesn't support parsing JSON with duplicate
-// keys, so we need to use this technique to merge the
-// keys.
+// postPolicyFieldName matches the JSON tags in parsePostPolicyForm using
+// the same Unicode case folding as encoding/json.
+func postPolicyFieldName(key string) (string, error) {
+	for _, name := range []string{"expiration", "conditions"} {
+		if strings.EqualFold(key, name) {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("json: unknown field %q", key)
+}
+
+// sanitizePolicy rejects unknown or repeated top-level fields and re-encodes
+// policy objects for strict decoding.
 func sanitizePolicy(r io.Reader) (io.Reader, error) {
 	var buf bytes.Buffer
 	e := json.NewEncoder(&buf)
 	d := jstream.NewDecoder(r, 0).ObjectAsKVS().MaxDepth(10)
 	sset := set.NewStringSet()
-	for mv := range d.Stream() {
+	stream := d.Stream()
+	defer func() {
+		// Drain the stream on early return so the decoder goroutine can finish.
+		for range stream {
+		}
+	}()
+	for mv := range stream {
 		if mv.ValueType == jstream.Object {
 			// This is a JSON object type (that preserves key order)
 			kvs, ok := mv.Value.(jstream.KVS)
 			if ok {
 				for _, kv := range kvs {
-					if sset.Contains(kv.Key) {
-						// Reject duplicate conditions or expiration.
-						return nil, fmt.Errorf("input policy has multiple %s, please fix your client code", kv.Key)
+					name, err := postPolicyFieldName(kv.Key)
+					if err != nil {
+						return nil, err
 					}
-					sset.Add(kv.Key)
+					if sset.Contains(name) {
+						return nil, fmt.Errorf("input policy has multiple %s, please fix your client code", name)
+					}
+					sset.Add(name)
 				}
 			}
-			e.Encode(kvs)
+			if err := e.Encode(kvs); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return &buf, d.Err()
@@ -282,7 +300,7 @@ var keyInPolicyExceptions = map[string]bool{
 // checkPostPolicy - apply policy conditions and validate input values.
 // Note that content-length-range is checked in the API handler function PostPolicyBucketHandler.
 // formValues is the already-canonicalized form values from the POST request.
-func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) error {
+func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm, fanOutEntries []minio.PutObjectFanOutEntry) error {
 	// Check if policy document expiry date is still not reached
 	if !postPolicyForm.Expiration.After(UTCNow()) {
 		return fmt.Errorf("Invalid according to Policy: Policy expired")
@@ -297,6 +315,10 @@ func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 			continue
 		}
 		mustFindInPolicy[key] = values
+	}
+	if len(fanOutEntries) > 0 {
+		// The list is decoded separately and has no entry in formValues.
+		mustFindInPolicy[http.CanonicalHeaderKey(postPolicyFanOutList)] = nil
 	}
 
 	// Iterate over policy conditions and check them against received form fields
@@ -313,22 +335,33 @@ func checkPostPolicy(formValues http.Header, postPolicyForm PostPolicyForm) erro
 			return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s, %s]. FormValues have multiple values: [%s]", op, policy.Key, policy.Value, strings.Join(mustFindInPolicy[formCanonicalName], ", "))
 		}
 
-		// If the current policy condition is known
-		if startsWithSupported, condFound := startsWithConds[policy.Key]; condFound {
-			// Check if the current condition supports starts-with operator
-			if op == policyCondStartsWith && !startsWithSupported {
+		if len(fanOutEntries) > 0 {
+			switch policy.Key {
+			case "$" + postPolicyFanOutList:
+				// An unrestricted prefix opts into fan-out. Destination
+				// constraints are enforced through $key.
+				if op != policyCondStartsWith || policy.Value != "" {
+					return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
+				}
+			case "$key":
+				for i := range fanOutEntries {
+					if !checkPolicyCond(op, fanOutEntries[i].Key, policy.Value) {
+						return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
+					}
+				}
+			}
+		}
+
+		// The table restricts prefix matching. Every field must satisfy its conditions.
+		startsWithSupported, known := startsWithConds[policy.Key]
+		if known && op == policyCondStartsWith && !startsWithSupported {
+			return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
+		}
+		if !checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value) {
+			if known {
 				return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
 			}
-			// Check if current policy condition is satisfied
-			if !checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value) {
-				return fmt.Errorf("Invalid according to Policy: Policy Condition failed")
-			}
-		} else if strings.HasPrefix(policy.Key, "$x-amz-meta-") || strings.HasPrefix(policy.Key, "$x-amz-") {
-			// This covers all conditions X-Amz-Meta-* and X-Amz-*
-			// Check if policy condition is satisfied
-			if !checkPolicyCond(op, formValues.Get(formCanonicalName), policy.Value) {
-				return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s, %s]", op, policy.Key, policy.Value)
-			}
+			return fmt.Errorf("Invalid according to Policy: Policy Condition failed: [%s, %s, %s]", op, policy.Key, policy.Value)
 		}
 		delete(mustFindInPolicy, formCanonicalName)
 	}

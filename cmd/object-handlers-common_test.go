@@ -114,6 +114,10 @@ func TestCheckPreconditions(t *testing.T) {
 			if tc.expectedCode != recorder.Code {
 				t.Errorf("test: %s, got code: %d, want: %d", tc.name, recorder.Code, tc.expectedCode)
 			}
+			if tc.expectedCode == http.StatusNotModified && (multipartConditionResponseETag(recorder) != tc.objInfo.ETag ||
+				recorder.Header().Get(xhttp.LastModified) != tc.objInfo.ModTime.Format(http.TimeFormat)) {
+				t.Errorf("conditional HEAD missing object headers: %v", recorder.Header())
+			}
 		})
 	}
 	testCases = []struct {
@@ -175,6 +179,110 @@ func TestCheckPreconditions(t *testing.T) {
 			}
 			if tc.expectedCode != recorder.Code {
 				t.Errorf("test: %s, got code: %d, want: %d", tc.name, recorder.Code, tc.expectedCode)
+			}
+		})
+	}
+}
+
+func TestCheckPreconditionsPUT(t *testing.T) {
+	obj := ObjectInfo{ETag: "current", ModTime: time.Unix(100, 0)}
+	for _, tc := range []struct {
+		method, header, value string
+		wantStop              bool
+	}{
+		{http.MethodPut, xhttp.IfMatch, `"current"`, false},
+		{http.MethodPut, xhttp.IfMatch, `"old"`, true},
+		{http.MethodPost, xhttp.IfNoneMatch, `"old"`, false},
+		{http.MethodPost, xhttp.IfNoneMatch, "*", true},
+	} {
+		t.Run(tc.method+"/"+tc.header+"/"+tc.value, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/bucket/object", nil)
+			req.Header.Set(tc.header, tc.value)
+			rec := httptest.NewRecorder()
+			if stop := checkPreconditionsPUT(t.Context(), rec, req, obj, ObjectOptions{}); stop != tc.wantStop {
+				t.Fatalf("stop = %v, want %v", stop, tc.wantStop)
+			}
+			if tc.wantStop {
+				checkWritePreconditionFailed(t, rec)
+			} else if rec.Code != http.StatusOK || len(rec.Header()) != 0 || rec.Body.Len() != 0 {
+				t.Errorf("unexpected response before write: %d %v %s", rec.Code, rec.Header(), rec.Body)
+			}
+		})
+	}
+}
+
+func TestCheckCopySource(t *testing.T) {
+	for _, tc := range []struct {
+		bucket, object string
+		want           APIErrorCode
+	}{
+		{"photos", "album/image.jpg", ErrNone},
+		{"photos", "album/", ErrNone},
+		{"photos", "album" + globalDirSuffix, ErrInvalidCopySource},
+		{"photos", "album" + globalDirSuffixWithSlash + "image.jpg", ErrInvalidCopySource},
+		{minioReservedBucket + "-archive", "file", ErrNone},
+		{"photos", minioMetaBucket, ErrNone},
+		{"", "file", ErrInvalidCopySource},
+		{"photos", "", ErrInvalidCopySource},
+		{minioMetaBucket, "", ErrInvalidCopySource},
+		{minioMetaBucket, "file", ErrAllAccessDisabled},
+		{minioMetaBucket + "-tmp", "file", ErrAllAccessDisabled},
+		{minioReservedBucket, "file", ErrAllAccessDisabled},
+	} {
+		if got := checkCopySource(tc.bucket, tc.object); got != tc.want {
+			t.Errorf("checkCopySource(%q, %q) = %v, want %v", tc.bucket, tc.object, got, tc.want)
+		}
+	}
+}
+
+// CopyObject and UploadPartCopy share the same source conditions.
+func TestCheckCopyObjectPreconditions(t *testing.T) {
+	objInfo := ObjectInfo{ETag: "aa", ModTime: time.Date(2024, time.August, 26, 2, 1, 1, 999999999, time.UTC)}
+	before := objInfo.ModTime.Add(-time.Second).Format(http.TimeFormat)
+	same := objInfo.ModTime.Format(http.TimeFormat)
+	after := objInfo.ModTime.Add(time.Second).Format(http.TimeFormat)
+	testCases := []struct {
+		name    string
+		headers map[string]string
+		skip    bool
+	}{
+		{"no-conditions", nil, false},
+		{"match-true", map[string]string{xhttp.AmzCopySourceIfMatch: `"aa"`}, false},
+		{"match-false", map[string]string{xhttp.AmzCopySourceIfMatch: "bb"}, true},
+		{"none-match-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "bb"}, false},
+		{"none-match-false", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa"}, true},
+		{"modified-since-before", map[string]string{xhttp.AmzCopySourceIfModifiedSince: before}, false},
+		{"modified-since-same-second", map[string]string{xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"unmodified-since-same-second", map[string]string{xhttp.AmzCopySourceIfUnmodifiedSince: same}, false},
+		{"unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
+		{"match-true-unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfMatch: `"aa"`, xhttp.AmzCopySourceIfUnmodifiedSince: before}, false},
+		{"match-true-unmodified-since-true", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfUnmodifiedSince: same}, false},
+		{"match-false-unmodified-since-true", map[string]string{xhttp.AmzCopySourceIfMatch: "bb", xhttp.AmzCopySourceIfUnmodifiedSince: after}, true},
+		{"match-false-unmodified-since-false", map[string]string{xhttp.AmzCopySourceIfMatch: "bb", xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
+		{"none-match-false-modified-since-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: before}, true},
+		{"none-match-true-modified-since-false", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "bb", xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"none-match-true-modified-since-true", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "bb", xhttp.AmzCopySourceIfModifiedSince: before}, false},
+		{"none-match-false-modified-since-false", map[string]string{xhttp.AmzCopySourceIfNoneMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"match-does-not-skip-modified-since", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfModifiedSince: same}, true},
+		{"match-does-not-skip-none-match", map[string]string{xhttp.AmzCopySourceIfMatch: "aa", xhttp.AmzCopySourceIfNoneMatch: "aa"}, true},
+		{"destination-match-does-not-skip-source-date", map[string]string{xhttp.IfMatch: "aa", xhttp.AmzCopySourceIfUnmodifiedSince: before}, true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPut, "/bucket/b", nil)
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+			if got := checkCopyObjectPreconditions(t.Context(), recorder, request, objInfo); got != tc.skip {
+				t.Fatalf("got skip=%v (code %d), want %v", got, recorder.Code, tc.skip)
+			}
+			if tc.skip {
+				if recorder.Code != http.StatusPreconditionFailed || bytes.Count(recorder.Body.Bytes(), []byte("<Code>PreconditionFailed</Code>")) != 1 {
+					t.Errorf("expected one 412 PreconditionFailed, got %d: %s", recorder.Code, recorder.Body)
+				}
+			} else if recorder.Code != http.StatusOK || recorder.Body.Len() != 0 {
+				t.Errorf("unexpected response before copy: %d: %s", recorder.Code, recorder.Body)
 			}
 		})
 	}

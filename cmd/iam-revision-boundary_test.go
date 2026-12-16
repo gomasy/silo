@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
+	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/grid"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 	"github.com/pgsty/silo-pkg/v3/policy"
@@ -258,6 +260,116 @@ func TestIAMGroupItemWithoutGrantsYieldsToLaterRevocation(t *testing.T) {
 	}
 }
 
+func TestIAMGroupMemberRemovalOrdering(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	const group = "project-team"
+	origin := UTCNow().Add(-time.Hour)
+	removedAt := origin.Add(2 * time.Minute)
+	newer := removedAt.Add(time.Minute)
+	revision := newer.Add(time.Minute)
+
+	// A group written by another node is initially absent from this cache.
+	gi := newGroupInfo([]string{"early", "equal", "legacy", "later", "other"})
+	for _, user := range gi.Members {
+		iamAdminUser(withIAMReplicationTime(ctx, origin), t, sys, user, "")
+	}
+	gi.Status = statusDisabled
+	gi.UpdatedAt = revision
+	gi.MemberGrants = map[string]time.Time{
+		"early": origin, "equal": removedAt, "later": newer, "other": origin,
+	}
+	mustIAM(t, sys.store.saveIAMConfig(ctx, &gi, getGroupInfoPath(group)))
+
+	change := &madmin.SRGroupInfo{UpdateReq: madmin.GroupAddRemove{
+		Group: group, IsRemove: true, Members: []string{"early", "equal", "legacy", "later"},
+	}}
+	want := []string{"later", "other"}
+	for range 2 {
+		// Delivery and replay must agree in both directions of the cache.
+		mustIAM(t, globalSiteReplicationSys.PeerGroupInfoChangeHandler(ctx, change, removedAt))
+		gd, err := sys.GetGroupDescription(group)
+		mustIAM(t, err)
+		if !slices.Equal(gd.Members, want) || gd.Status != statusDisabled || !gd.UpdatedAt.Equal(revision) {
+			t.Fatalf("unexpected group after member removal: %+v", gd)
+		}
+		for _, user := range gi.Members {
+			info, err := sys.store.GetUserInfo(user)
+			mustIAM(t, err)
+			if slices.Contains(info.MemberOf, group) != slices.Contains(want, user) {
+				t.Fatalf("unexpected groups for %s: %v", user, info.MemberOf)
+			}
+		}
+	}
+
+	var stored GroupInfo
+	mustIAM(t, sys.store.loadIAMConfig(ctx, &stored, getGroupInfoPath(group)))
+	if !slices.Equal(stored.Members, want) || len(stored.MemberGrants) != len(want) ||
+		!stored.MemberGrants["later"].Equal(newer) || !stored.MemberGrants["other"].Equal(origin) ||
+		!stored.UpdatedAt.Equal(revision) || stored.Status != statusDisabled {
+		t.Fatalf("unexpected persisted group: %+v", stored)
+	}
+
+	// A newer removal advances the revision and clears the cached membership.
+	next := revision.Add(time.Minute)
+	mustIAM(t, globalSiteReplicationSys.PeerGroupInfoChangeHandler(ctx, change, next))
+	gd, err := sys.GetGroupDescription(group)
+	mustIAM(t, err)
+	info, err := sys.store.GetUserInfo("later")
+	mustIAM(t, err)
+	if !gd.UpdatedAt.Equal(next) || !slices.Equal(gd.Members, []string{"other"}) || len(info.MemberOf) != 0 {
+		t.Fatalf("unexpected group after newer removal: %+v, memberships %v", gd, info.MemberOf)
+	}
+}
+
+func TestIAMGroupMemberRemovalAcrossNodes(t *testing.T) {
+	ctx, sys, obj := prepareIAMRevisionFixture(t)
+	const group = "project-members"
+	iamAdminUser(ctx, t, sys, "first", "")
+	iamAdminUser(ctx, t, sys, "second", "")
+	origin := UTCNow()
+	_, err := sys.AddUsersToGroup(withIAMReplicationTime(ctx, origin), group, []string{"first"})
+	mustIAM(t, err)
+
+	// A sibling adds another member before the original node gets notified.
+	sibling := &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, sys.usersSysType)}
+	mustIAM(t, sibling.LoadIAMCache(ctx, true))
+	revision := origin.Add(2 * time.Minute)
+	_, err = sibling.AddUsersToGroup(withIAMReplicationTime(ctx, revision), group, []string{"second"})
+	mustIAM(t, err)
+	change := &madmin.SRGroupInfo{UpdateReq: madmin.GroupAddRemove{
+		Group: group, IsRemove: true, Members: []string{"first"},
+	}}
+	mustIAM(t, globalSiteReplicationSys.PeerGroupInfoChangeHandler(ctx, change, origin.Add(time.Minute)))
+
+	// The sibling must reload the change even at the same group revision.
+	mustIAM(t, sibling.GroupNotificationHandler(ctx, group))
+	for _, store := range []*IAMStoreSys{sys.store, sibling} {
+		gd, err := store.GetGroupDescription(group)
+		mustIAM(t, err)
+		if !slices.Equal(gd.Members, []string{"second"}) || !gd.UpdatedAt.Equal(revision) {
+			t.Fatalf("unexpected merged group: %+v", gd)
+		}
+		info, err := store.GetUserInfo("second")
+		mustIAM(t, err)
+		if !slices.Equal(info.MemberOf, []string{group}) {
+			t.Fatalf("missing sibling membership: %v", info.MemberOf)
+		}
+	}
+
+	// A local edit still validates users and advances a revision ahead of
+	// the local clock without applying a peer timestamp check.
+	if _, err := sys.RemoveUsersFromGroup(ctx, group, []string{"unknown"}); !errors.Is(err, errNoSuchUser) {
+		t.Fatalf("local validation returned %v, want %v", err, errNoSuchUser)
+	}
+	at, err := sys.RemoveUsersFromGroup(ctx, group, []string{"second"})
+	mustIAM(t, err)
+	gd, err := sys.GetGroupDescription(group)
+	mustIAM(t, err)
+	if !at.After(revision) || !gd.UpdatedAt.Equal(at) || len(gd.Members) != 0 {
+		t.Fatalf("unexpected group after local edit: %+v", gd)
+	}
+}
+
 func TestIAMGroupRevocationCommitAndRecreation(t *testing.T) {
 	for _, backend := range []string{"object", "etcd"} {
 		t.Run(backend, func(t *testing.T) { testIAMGroupRevocationCommitAndRecreation(t, backend) })
@@ -331,6 +443,213 @@ func testIAMGroupRevocationCommitAndRecreation(t *testing.T, backend string) {
 	}
 }
 
+func TestIAMParentRevocationSources(t *testing.T) {
+	const name = "member"
+	cache := newIamCache()
+	service := newUserIdentity(auth.Credentials{
+		AccessKey: name, ParentUser: "owner",
+		Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType},
+	})
+	service.RevokedBefore = time.Unix(200, 0).UTC()
+	cache.iamUsersMap[name] = service
+	if got := cache.userRevocation(name); !got.RevokedBefore.IsZero() {
+		t.Fatalf("unexpected parent boundary %v", got.RevokedBefore)
+	}
+
+	before := service.RevokedBefore.Add(-time.Minute)
+	cache.revisions = &iamRevisionIndex{parents: map[string]iamParentRevision{
+		name: {before: before, deleted: true},
+	}}
+	if got := cache.userRevocation(name); !got.Deleted || !got.RevokedBefore.Equal(before) {
+		t.Fatalf("lost indexed deletion at %v, got deleted=%t before=%v", before, got.Deleted, got.RevokedBefore)
+	}
+
+	cache.revisions.parents[name] = iamParentRevision{before: before}
+	regular := newUserIdentity(auth.Credentials{AccessKey: name})
+	regular.RevokedBefore = before.Add(time.Second)
+	cache.iamUsersMap[name] = regular
+	if got := cache.userRevocation(name); !got.RevokedBefore.Equal(regular.RevokedBefore) {
+		t.Fatalf("expected newer regular user boundary %v, got %v", regular.RevokedBefore, got.RevokedBefore)
+	}
+}
+
+func TestIAMParentPolicySources(t *testing.T) {
+	const subject, issuer = "member", "https://idp.example"
+	name := openIDParentUser(subject, issuer)
+	claims := map[string]any{subClaim: subject, issClaim: issuer}
+	backend := newIAMObjectStore(nil, MinIOUsersSysType)
+	cache := backend.iamCache
+	sys := &IAMSys{store: &IAMStoreSys{IAMStorageAPI: backend}}
+	loader := cacheOnlyMappingLoader{IAMStoreSys: sys.store, missErr: errNoSuchPolicy}
+	cache.iamGroupsMap["editors"] = newGroupInfo(nil)
+	cache.iamGroupPolicyMap.Store("editors", newMappedPolicy("edit"))
+	cache.iamSTSPolicyMap.Store(name, newMappedPolicy("read"))
+
+	service := newUserIdentity(auth.Credentials{
+		AccessKey: name, SecretKey: "service-secret", ParentUser: "owner",
+		Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType}, Groups: []string{"editors"},
+	})
+	for _, status := range []string{auth.AccountOn, auth.AccountOff} {
+		service.Credentials.Status = status
+		cache.iamUsersMap[name] = service
+		got, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false)
+		mustIAM(t, err)
+		if !slices.Equal(got, []string{"read"}) {
+			t.Fatalf("virtual parent policies with service status %q = %v, want [read]", status, got)
+		}
+	}
+
+	cache.iamSTSPolicyMap.Delete(name)
+	if _, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, nil, false); !errors.Is(err, errNoSuchPolicy) {
+		t.Fatalf("service account alone cannot establish a parent, got %v", err)
+	}
+
+	regular := newUserIdentity(auth.Credentials{
+		AccessKey: name, SecretKey: "regular-secret", Status: auth.AccountOn, Groups: []string{"editors"},
+	})
+	cache.iamUsersMap[name] = regular
+	cache.iamSTSPolicyMap.Store(name, newMappedPolicy("external"))
+	for _, derived := range []bool{false, true} {
+		got, err := sys.resolveMappedPolicyNames(cache, loader, name, derived, nil, claims, false)
+		mustIAM(t, err)
+		if !slices.Equal(got, []string{"edit"}) {
+			t.Fatalf("group-only regular user (derived=%t) policies = %v, want [edit]", derived, got)
+		}
+	}
+
+	cache.iamUserPolicyMap.Store(name, newMappedPolicy("read"))
+	got, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false)
+	mustIAM(t, err)
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"edit", "read"}) {
+		t.Fatalf("regular parent policies = %v, want [edit read]", got)
+	}
+	regular.Credentials.Status = auth.AccountOff
+	cache.iamUsersMap[name] = regular
+	if _, err := sys.resolveMappedPolicyNames(cache, loader, name, true, nil, claims, false); !errors.Is(err, errNoSuchPolicy) {
+		t.Fatalf("expected disabled regular parent to be rejected, got %v", err)
+	}
+}
+
+type iamUnavailableMappingStore struct{ IAMStorageAPI }
+
+func (s iamUnavailableMappingStore) loadIAMConfig(ctx context.Context, item any, path string) error {
+	if strings.HasPrefix(path, iamConfigPolicyDBSTSUsersPrefix) {
+		return errErasureReadQuorum
+	}
+	return s.IAMStorageAPI.loadIAMConfig(ctx, item, path)
+}
+
+func TestIAMSTSParentNameReservation(t *testing.T) {
+	for _, backend := range []string{"object", "etcd"} {
+		t.Run(backend, func(t *testing.T) { testIAMSTSParentNameReservation(t, backend) })
+	}
+}
+
+func testIAMSTSParentNameReservation(t *testing.T, backend string) {
+	ctx, sys, obj := prepareIAMRevisionFixture(t, backend)
+	const name = "mapped-parent"
+	req := madmin.AddOrUpdateUserReq{SecretKey: "regular-user-password", Status: madmin.AccountEnabled}
+
+	unavailable := &IAMStoreSys{IAMStorageAPI: iamUnavailableMappingStore{sys.store.IAMStorageAPI}}
+	if _, err := unavailable.AddUser(ctx, name, req); !errors.Is(err, errErasureReadQuorum) {
+		t.Fatalf("creating a user with unavailable mappings returned %v", err)
+	}
+
+	_, err := sys.PolicyDBSet(ctx, name, "readwrite", stsUser, false)
+	mustIAM(t, err)
+
+	newStore := func() *IAMStoreSys {
+		if es, ok := sys.store.IAMStorageAPI.(*IAMEtcdStore); ok {
+			return &IAMStoreSys{IAMStorageAPI: newIAMEtcdStore(es.client, MinIOUsersSysType)}
+		}
+		return &IAMStoreSys{IAMStorageAPI: newIAMObjectStore(obj, MinIOUsersSysType)}
+	}
+	cold := newStore()
+	for _, store := range []*IAMStoreSys{sys.store, cold} {
+		if _, err := store.AddUser(ctx, name, req); !errors.Is(err, errIAMActionNotAllowed) {
+			t.Fatalf("creating a regular user with a reserved name returned %v", err)
+		}
+		if _, ok := store.GetUser(name); ok {
+			t.Fatal("refused creation cached a user")
+		}
+		got, err := store.PolicyDBGet(name)
+		mustIAM(t, err)
+		if !slices.Equal(got, []string{"readwrite"}) {
+			t.Fatalf("virtual parent policies = %v, want [readwrite]", got)
+		}
+	}
+
+	if err := sys.store.loadIAMConfig(ctx, &UserIdentity{}, getUserIdentityPath(name, regUser)); !errors.Is(err, errConfigNotFound) {
+		t.Fatalf("expected no stored user after refused creation, got %v", err)
+	}
+
+	// A peer snapshot may arrive before the mapping removal. Keep its
+	// revision and apply only regular user policies on this site.
+	at := UTCNow()
+	if _, err := sys.store.AddUser(withIAMReplicationTime(ctx, at), name, req); !errors.Is(err, errIAMActionNotAllowed) {
+		t.Fatalf("a local timestamp alone must not mark a peer write, got %v", err)
+	}
+	written, err := sys.store.AddUser(withPeerIAMCredential(ctx, at), name, req)
+	mustIAM(t, err)
+	if !written.Equal(at) {
+		t.Fatalf("replicated revision = %v, want %v", written, at)
+	}
+	got, err := sys.PolicyDBGet(name)
+	mustIAM(t, err)
+	if len(got) != 0 {
+		t.Fatalf("replicated regular user policies = %v, want none", got)
+	}
+
+	// Both records can coexist in older stores. An update must still work
+	// on a node which has yet to cache the regular user.
+	req.Status = madmin.AccountDisabled
+	_, err = cold.AddUser(ctx, name, req)
+	mustIAM(t, err)
+	if u, ok := cold.GetUser(name); !ok || u.Credentials.Status != auth.AccountOff {
+		t.Fatal("cold update did not disable the existing user")
+	}
+	req.Status = madmin.AccountEnabled
+	_, err = sys.CreateUser(ctx, name, req)
+	mustIAM(t, err)
+
+	// The retained mapping predates the user tombstone and no longer
+	// reserves this name when the regular user is recreated.
+	mustIAM(t, sys.DeleteUser(ctx, name, false))
+	_, err = sys.CreateUser(ctx, name, req)
+	mustIAM(t, err)
+
+	// Observe a removal on another node before cache refresh.
+	const released = "released-parent"
+	_, err = sys.PolicyDBSet(ctx, released, "readwrite", stsUser, false)
+	mustIAM(t, err)
+	_, err = cold.PolicyDBSet(ctx, released, "", stsUser, false)
+	mustIAM(t, err)
+	_, err = sys.CreateUser(ctx, released, req)
+	mustIAM(t, err)
+
+	t.Run("legacy user without revision or embedded key", func(t *testing.T) {
+		const legacy = "legacy-member"
+		path := getUserIdentityPath(legacy, regUser)
+		record := map[string]any{
+			"version":     1,
+			"credentials": auth.Credentials{SecretKey: "legacy-user-password", Status: auth.AccountOn},
+		}
+		mustIAM(t, sys.store.saveIAMConfig(ctx, record, path))
+		_, err := sys.PolicyDBSet(ctx, legacy, "readwrite", stsUser, false)
+		mustIAM(t, err)
+
+		node := newStore()
+		_, err = node.AddUser(ctx, legacy, madmin.AddOrUpdateUserReq{SecretKey: "legacy-user-password", Status: madmin.AccountDisabled})
+		mustIAM(t, err)
+		var updated UserIdentity
+		mustIAM(t, sys.store.loadIAMConfig(ctx, &updated, path))
+		if updated.Credentials.Status != auth.AccountOff || updated.Credentials.AccessKey != legacy {
+			t.Fatal("cold update did not persist the disabled legacy user under its original name")
+		}
+	})
+}
+
 // A committed revision is observable before all cached dependents have been
 // cleaned up. Every authorization read must apply that boundary in this window.
 func TestIAMCachedMappingHonorsCommittedRevision(t *testing.T) {
@@ -374,6 +693,59 @@ func TestIAMCachedMappingHonorsCommittedRevision(t *testing.T) {
 	mustIAM(t, err)
 	if gd.Policy != "" {
 		t.Fatal("group listing exposed a revoked mapping")
+	}
+}
+
+func TestIAMPolicyChangesHonorCommittedRevision(t *testing.T) {
+	ctx, sys, _ := prepareIAMRevisionFixture(t)
+	store := sys.store
+	const user, group = "mapping-user", "mapping-group"
+	boundary := UTCNow().Add(-time.Hour)
+	u := newUserIdentity(auth.Credentials{AccessKey: user, Status: auth.AccountOn})
+	g := newGroupInfo(nil)
+	u.RevokedBefore, g.RevokedBefore = boundary, boundary
+	mustIAM(t, store.saveIAMConfig(ctx, &u, getUserIdentityPath(user, regUser)))
+	mustIAM(t, store.saveIAMConfig(ctx, &g, getGroupInfoPath(group)))
+
+	// Parent revisions are committed, but dependent cache cleanup is pending.
+	old := MappedPolicy{Version: 1, Policies: "readonly,retired", UpdatedAt: boundary}
+	cache := store.lock()
+	cache.iamUsersMap[user] = u
+	cache.iamGroupsMap[group] = g
+	cache.iamUserPolicyMap.Store(user, old)
+	cache.iamGroupPolicyMap.Store(group, old)
+	store.unlock()
+
+	mustIAM(t, store.PolicyNotificationHandler(ctx, "retired"))
+	for _, tc := range []struct {
+		name    string
+		isGroup bool
+	}{{user, false}, {group, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if mp, ok := store.GetMappedPolicy(tc.name, tc.isGroup); ok {
+				t.Fatalf("notification made revoked policies effective: %q", mp.Policies)
+			}
+			_, _, _, err := store.PolicyDBUpdate(ctx, tc.name, tc.isGroup, regUser, []string{"readonly"}, false)
+			if !errors.Is(err, errNoPolicyToAttachOrDetach) {
+				t.Fatalf("detach of a revoked policy should have no effect, got %v", err)
+			}
+
+			_, _, effective, err := store.PolicyDBUpdate(ctx, tc.name, tc.isGroup, regUser, []string{"writeonly"}, true)
+			mustIAM(t, err)
+			var saved MappedPolicy
+			mustIAM(t, store.loadIAMConfig(ctx, &saved, getMappedPolicyPath(tc.name, regUser, tc.isGroup)))
+			if !slices.Equal(effective, []string{"writeonly"}) || saved.Policies != "writeonly" {
+				t.Fatalf("expected only the new policy, got effective %v, stored %q", effective, saved.Policies)
+			}
+
+			// A later explicit grant must retain the current mapping.
+			_, _, effective, err = store.PolicyDBUpdate(ctx, tc.name, tc.isGroup, regUser, []string{"readonly"}, true)
+			mustIAM(t, err)
+			slices.Sort(effective)
+			if !slices.Equal(effective, []string{"readonly", "writeonly"}) {
+				t.Fatalf("unexpected policies after regrant: %v", effective)
+			}
+		})
 	}
 }
 

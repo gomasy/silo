@@ -34,6 +34,7 @@ import (
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/minio-go/v7/pkg/signer"
 	xhttp "github.com/minio/minio/internal/http"
 	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/pgsty/silo-pkg/v3/randreader"
@@ -90,7 +91,7 @@ func selfSpeedTest(ctx context.Context, opts speedTestOpts) (res SpeedTestResult
 	uploadsCtx, uploadsCancel := context.WithTimeout(ctx, opts.duration)
 	defer uploadsCancel()
 
-	objNamePrefix := pathJoin(speedTest, mustGetUUID())
+	objNamePrefix := speedTestPrefix(opts.runID) + mustGetUUID()
 
 	userMetadata := make(map[string]string)
 	userMetadata[globalObjectPerfUserMetadata] = "true" // Bypass S3 API freeze
@@ -249,6 +250,7 @@ type netPerfRX struct {
 	firstToDisconnect time.Time // time at which the first peer disconnects from us
 	RXSample          uint64    // RX bytes between lastToConnect and firstToDisconnect
 	activeConnections uint64
+	resetPending      bool
 	sync.RWMutex
 }
 
@@ -264,6 +266,12 @@ func (n *netPerfRX) Disconnect() {
 	n.Lock()
 	defer n.Unlock()
 	n.activeConnections--
+	if n.resetPending {
+		if n.activeConnections == 0 {
+			n.clearLocked()
+		}
+		return
+	}
 	if n.firstToDisconnect.IsZero() {
 		n.RXSample = atomic.LoadUint64(&n.RX)
 		n.firstToDisconnect = time.Now()
@@ -276,13 +284,27 @@ func (n *netPerfRX) ActiveConnections() uint64 {
 	return n.activeConnections
 }
 
-func (n *netPerfRX) Reset() {
+// Reset returns a completed sample. When a measurement is canceled, let
+// the last receiver clear it so a late disconnect cannot seed the next one.
+func (n *netPerfRX) Reset() (uint64, time.Duration) {
 	n.Lock()
 	defer n.Unlock()
-	n.RX = 0
+	if n.activeConnections != 0 {
+		n.resetPending = true
+		return 0, 0
+	}
+	sample := n.RXSample
+	elapsed := n.firstToDisconnect.Sub(n.lastToConnect)
+	n.clearLocked()
+	return sample, elapsed
+}
+
+func (n *netPerfRX) clearLocked() {
+	atomic.StoreUint64(&n.RX, 0)
 	n.RXSample = 0
 	n.lastToConnect = time.Time{}
 	n.firstToDisconnect = time.Time{}
+	n.resetPending = false
 }
 
 // Reader to read random data.
@@ -353,14 +375,19 @@ func netperf(ctx context.Context, duration time.Duration) madmin.NetperfNodeResu
 }
 
 func siteNetperf(ctx context.Context, duration time.Duration) madmin.SiteNetPerfNodeResult {
-	r := &netperfReader{eof: make(chan struct{})}
-	r.buf = make([]byte, 128*humanize.KiByte)
-	rand.Read(r.buf)
-
 	clusterInfos, err := globalSiteReplicationSys.GetClusterInfo(ctx)
 	if err != nil {
 		return madmin.SiteNetPerfNodeResult{Error: err.Error()}
 	}
+
+	// Replication may have been disabled since the handler checked it.
+	if len(clusterInfos.Sites) == 0 {
+		return madmin.SiteNetPerfNodeResult{Error: errSRNotEnabled.Error()}
+	}
+
+	r := &netperfReader{eof: make(chan struct{})}
+	r.buf = make([]byte, 128*humanize.KiByte)
+	rand.Read(r.buf)
 
 	// Scale the number of connections from 32 -> 4 from small to large clusters.
 	connectionsPerPeer := 3 + (29+len(clusterInfos.Sites)-1)/len(clusterInfos.Sites)
@@ -390,26 +417,28 @@ func siteNetperf(ctx context.Context, duration time.Duration) madmin.SiteNetPerf
 		}
 	}
 
-	time.Sleep(duration)
+	// Stop the stream and join the senders even if the caller leaves early.
+	err = sleepContext(ctx, duration)
 	xioutil.SafeClose(r.eof)
 	wg.Wait()
-	for globalSiteNetPerfRX.ActiveConnections() != 0 && !contextCanceled(ctx) {
-		time.Sleep(time.Second)
+	for err == nil && globalSiteNetPerfRX.ActiveConnections() != 0 {
+		err = sleepContext(ctx, time.Second)
 	}
-	rx := float64(globalSiteNetPerfRX.RXSample)
-	delta := globalSiteNetPerfRX.firstToDisconnect.Sub(globalSiteNetPerfRX.lastToConnect)
+	rx, delta := globalSiteNetPerfRX.Reset()
+	if err != nil {
+		return madmin.SiteNetPerfNodeResult{Error: err.Error()}
+	}
 	// If the first disconnected before the last connected, we likely had a network issue.
 	if delta <= 0 {
 		rx = 0
 		errStr = "detected network disconnections, possibly an unstable network"
 	}
 
-	globalSiteNetPerfRX.Reset()
 	return madmin.SiteNetPerfNodeResult{
 		Endpoint:        "",
-		TX:              r.n,
+		TX:              atomic.LoadUint64(&r.n),
 		TXTotalDuration: duration,
-		RX:              uint64(rx),
+		RX:              rx,
 		RXTotalDuration: delta,
 		Error:           errStr,
 		TotalConn:       uint64(connectionsPerPeer),
@@ -436,6 +465,16 @@ func perfNetRequest(ctx context.Context, deploymentID, reqPath string, reader io
 		result.Error = err.Error()
 		return result
 	}
+	// Sign both peer requests with the configured replication account.
+	// The data stream has no fixed length and cannot be hashed in advance.
+	if reader == nil {
+		req.Header.Set(xhttp.AmzContentSha256, emptySHA256)
+	} else {
+		req.Header.Set(xhttp.AmzContentSha256, unsignedPayload)
+	}
+	accessKey, secretKey := cli.GetAccessAndSecretKey()
+	req = signer.SignV4(*req, accessKey, secretKey, "", "")
+
 	client := &http.Client{
 		Transport: globalRemoteTargetTransport,
 	}
@@ -445,6 +484,13 @@ func perfNetRequest(ctx context.Context, deploymentID, reqPath string, reader io
 		return result
 	}
 	defer xhttp.DrainBody(resp.Body)
+	if reader != nil && resp.StatusCode == http.StatusNoContent {
+		return result
+	}
+	if resp.StatusCode != http.StatusOK {
+		result.Error = resp.Status
+		return result
+	}
 	err = gob.NewDecoder(resp.Body).Decode(&result)
 	// endpoint have been overwritten
 	result.Endpoint = rp.String()

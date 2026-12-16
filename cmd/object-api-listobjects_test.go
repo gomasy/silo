@@ -149,10 +149,12 @@ func testListObjectsVersionedFolders(obj ObjectLayer, instanceType string, t1 Te
 		{testBuckets[0], "unique/", "", "/", 1000, false, resultCases[0], ListObjectVersionsInfo{}, nil, true},
 		{testBuckets[0], "unique/folder", "", "/", 1000, false, resultCases[0], ListObjectVersionsInfo{}, nil, true},
 		{testBuckets[0], "unique/", "", "", 1000, false, resultCases[1], ListObjectVersionsInfo{}, nil, true},
-		{testBuckets[1], "unique/", "", "/", 1000, false, resultCases[0], ListObjectVersionsInfo{}, nil, true},
+		// Only history remains under this prefix.
+		{testBuckets[1], "unique/", "", "/", 1000, false, resultCases[2], ListObjectVersionsInfo{}, nil, true},
 		{testBuckets[1], "unique/folder/", "", "/", 1000, false, resultCases[2], ListObjectVersionsInfo{}, nil, true},
 		{testBuckets[0], "unique/", "", "/", 1000, true, ListObjectsInfo{}, resultCasesV[0], nil, true},
 		{testBuckets[0], "unique/", "", "", 1000, true, ListObjectsInfo{}, resultCasesV[1], nil, true},
+		{testBuckets[1], "unique/", "", "/", 1000, true, ListObjectsInfo{}, resultCasesV[0], nil, true},
 	}
 
 	for i, testCase := range testCases {
@@ -1103,6 +1105,17 @@ func testDeleteObjectVersion(obj ObjectLayer, instanceType string, t1 TestErrHan
 }
 
 // Wrapper for calling ListObjectVersions tests for both Erasure multiple disks and single node setup.
+// S3 rejects a version-id-marker without a key-marker with 400 InvalidArgument
+// ("A version-id marker cannot be specified without a key marker"), not 501.
+func TestListObjectVersionsVersionMarkerWithoutKeyMarker(t *testing.T) {
+	z := &erasureServerPools{}
+	_, err := z.ListObjectVersions(t.Context(), "bucket", "", "", "some-version-id", "", 10)
+	apiErr := toAPIError(t.Context(), err)
+	if apiErr.Code != "InvalidArgument" || apiErr.HTTPStatusCode != 400 {
+		t.Fatalf("got %s (%d), want InvalidArgument (400)", apiErr.Code, apiErr.HTTPStatusCode)
+	}
+}
+
 func TestListObjectVersions(t *testing.T) {
 	ExecObjectLayerTest(t, testListObjectVersions)
 }

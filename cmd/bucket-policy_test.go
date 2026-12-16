@@ -18,8 +18,10 @@
 package cmd
 
 import (
+	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"slices"
@@ -132,12 +134,15 @@ func TestGetConditionValuesRejectsClientSuppliedServerKeys(t *testing.T) {
 func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 	for name, source := range clientSuppliedConditionKeys {
 		t.Run(name, func(t *testing.T) {
-			hdr := map[string]string{name: "HEADER"}
 			var queryHdr map[string]string
-			if name == condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name() {
-				hdr[xhttp.AmzServerSideEncryption] = xhttp.AmzEncryptionKMS
+			switch name {
+			case strings.ToLower(xhttp.AmzContentSha256):
+				queryHdr = map[string]string{xhttp.Authorization: signV4Algorithm + " Credential=test"}
+			case condition.S3XAmzServerSideEncryptionAwsKmsKeyID.Name():
 				queryHdr = map[string]string{xhttp.AmzServerSideEncryption: xhttp.AmzEncryptionKMS}
 			}
+			hdr := map[string]string{name: "HEADER"}
+			maps.Copy(hdr, queryHdr)
 			fromHeader := condValuesForRequest(t, "http://minio.local/bkt/obj", hdr)
 			fromQuery := condValuesForRequest(t,
 				"http://minio.local/bkt/obj?"+url.Values{name: {"QUERY"}}.Encode(), queryHdr)
@@ -168,6 +173,162 @@ func TestGetConditionValuesUsesActualRequestSource(t *testing.T) {
 		"http://minio.local/bkt/obj?"+url.Values{xhttp.AmzObjectLockMode: {"COMPLIANCE"}}.Encode(), nil)
 	if got := resolvedConditionValues(fromQuery, "object-lock-mode"); len(got) != 0 {
 		t.Errorf("object-lock query value reached header condition as %v", got)
+	}
+}
+
+func TestGetConditionValuesOmitsUnusedPayloadHash(t *testing.T) {
+	for _, tc := range []struct {
+		kind          authType
+		authorization string
+		query         string
+	}{
+		{kind: authTypeAnonymous},
+		{kind: authTypeUnknown, authorization: "Other test"},
+		{kind: authTypeSignedV2, authorization: signV2Algorithm + " test:signature"},
+		{kind: authTypePresignedV2, query: "?" + xhttp.AmzAccessKeyID + "=test"},
+		{kind: authTypePostPolicy},
+		{kind: authTypeJWT, authorization: jwtAlgorithm + " test"},
+		{kind: authTypeSTS, query: "?" + xhttp.Action + "=AssumeRole"},
+	} {
+		t.Run(tc.kind.String(), func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPut, "/bucket/object"+tc.query, nil)
+			if tc.kind == authTypePostPolicy {
+				r.Method = http.MethodPost
+				r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+			}
+			if tc.authorization != "" {
+				r.Header.Set(xhttp.Authorization, tc.authorization)
+			}
+			if got := getRequestAuthType(r); got != tc.kind {
+				t.Fatalf("request type = %v, want %v", got, tc.kind)
+			}
+
+			for _, payload := range []string{emptySHA256, unsignedPayload} {
+				r.Header.Set(xhttp.AmzContentSha256, payload)
+				values := getConditionValues(r, "", auth.Credentials{})
+				for _, key := range []string{xhttp.AmzContentSha256, strings.ToLower(xhttp.AmzContentSha256)} {
+					if got, ok := values[key]; ok {
+						t.Errorf("condition %s = %q, want absent", key, got)
+					}
+				}
+				if got := r.Header.Get(xhttp.AmzContentSha256); got != payload {
+					t.Errorf("request payload hash changed from %q to %q", payload, got)
+				}
+			}
+		})
+	}
+}
+
+func TestGetConditionValuesListFields(t *testing.T) {
+	query := url.Values{
+		"prefix":    {"daily/", "weekly/"},
+		"delimiter": {"", "/"},
+		"max-keys":  {"25", "50"},
+		"view":      {"compact", "summary"},
+	}
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://silo.local/reports?"+query.Encode(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := getConditionValues(r, "", auth.Credentials{})
+	for _, key := range []string{"prefix", "delimiter", "max-keys"} {
+		if want := []string{query.Get(key)}; !slices.Equal(got[key], want) {
+			t.Errorf("%s condition = %q, want %q", key, got[key], want)
+		}
+		if !slices.Equal(r.Form[key], query[key]) {
+			t.Errorf("request %s changed to %q", key, r.Form[key])
+		}
+	}
+	if !slices.Equal(got["view"], query["view"]) {
+		t.Errorf("unrelated query values = %q", got["view"])
+	}
+}
+
+func TestGetConditionValuesScalarHeaders(t *testing.T) {
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodPut, "http://silo.local/reports/daily.csv", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header = http.Header{
+		xhttp.AmzCopySource:                {"/archive/a.csv", "/archive/b.csv"},
+		xhttp.AmzMetadataDirective:         {"COPY", "REPLACE"},
+		xhttp.AmzObjectLockMode:            {"governance", "COMPLIANCE"},
+		xhttp.AmzObjectLockLegalHold:       {"On", "OFF"},
+		xhttp.AmzObjectLockRetainUntilDate: {"2035-01-01T00:00:00Z", "2036-01-01T00:00:00Z"},
+		"X-Amz-Meta-Team":                  {"storage", "reports"},
+	}
+	original := r.Header.Clone()
+
+	got := getConditionValues(r, "", auth.Credentials{})
+	for key, want := range map[string][]string{
+		xhttp.AmzCopySource:             {"/archive/a.csv"},
+		xhttp.AmzMetadataDirective:      {"COPY"},
+		"Object-Lock-Mode":              {"GOVERNANCE"},
+		"Object-Lock-Legal-Hold":        {"ON"},
+		"Object-Lock-Retain-Until-Date": {"2035-01-01T00:00:00Z"},
+		"X-Amz-Meta-Team":               {"storage", "reports"},
+	} {
+		if !slices.Equal(got[key], want) {
+			t.Errorf("%s condition = %q, want %q", key, got[key], want)
+		}
+	}
+	for key, want := range original {
+		if !slices.Equal(r.Header[key], want) {
+			t.Errorf("request header %s changed from %q to %q", key, want, r.Header[key])
+		}
+	}
+}
+
+func TestGetConditionValuesObjectLockCase(t *testing.T) {
+	mode, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockMode.ToKey(), "COMPLIANCE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := condition.NewStringEqualsFunc("", condition.S3ObjectLockLegalHold.ToKey(), "OFF")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := condValuesForRequest(t, "http://silo.local/reports/daily.csv", map[string]string{
+		xhttp.AmzObjectLockMode:            "Compliance",
+		xhttp.AmzObjectLockRetainUntilDate: "2035-01-01T00:00:00Z",
+		xhttp.AmzObjectLockLegalHold:       "off",
+	})
+	if !condition.NewFunctions(mode, hold).Evaluate(got) {
+		t.Errorf("expected COMPLIANCE and OFF, got mode %q and legal hold %q", got["Object-Lock-Mode"], got["Object-Lock-Legal-Hold"])
+	}
+}
+
+func TestGetConditionValuesObjectLockFormFields(t *testing.T) {
+	r, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://silo.local/reports", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", "multipart/form-data")
+	r.Header.Set(xhttp.AmzObjectLockMode, "COMPLIANCE")
+	r.Header.Set(xhttp.AmzObjectLockLegalHold, "OFF")
+	form := http.Header{
+		xhttp.AmzObjectLockMode:            {"Governance"},
+		xhttp.AmzObjectLockLegalHold:       {"on"},
+		xhttp.AmzObjectLockRetainUntilDate: {"2035-02-01T12:00:00.123Z"},
+	}
+	got := getRequestConditionValues(r, "", auth.Credentials{}, "", nil, form)
+	absent := getRequestConditionValues(r, "", auth.Credentials{}, "", nil, http.Header{})
+	for key, want := range map[string]string{
+		"Object-Lock-Mode":              "GOVERNANCE",
+		"Object-Lock-Legal-Hold":        "ON",
+		"Object-Lock-Retain-Until-Date": form.Get(xhttp.AmzObjectLockRetainUntilDate),
+	} {
+		if !slices.Equal(got[key], []string{want}) {
+			t.Errorf("%s = %q, want %q", key, got[key], want)
+		}
+		if _, ok := absent[key]; ok {
+			t.Errorf("unexpected %s for a form without lock fields", key)
+		}
+	}
+	if form.Get(xhttp.AmzObjectLockMode) != "Governance" || form.Get(xhttp.AmzObjectLockLegalHold) != "on" {
+		t.Error("condition evaluation changed the signed form")
 	}
 }
 
@@ -302,6 +463,147 @@ func TestParseBucketPolicyStrictRejectsAmbiguousWildcardResources(t *testing.T) 
 	}
 }
 
+func TestGetConditionValuesBuiltinGroups(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	const statements = `{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::batch-authz/*"],
+		"Condition":{"ForAnyValue:StringEquals":{"aws:groups":"readers"}}},
+		{"Effect":"Deny","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::batch-authz/*"],
+		"Condition":{"StringEquals":{"aws:groups":"on-leave"}}}`
+	user, sub := batchContextUser(t, f, "group-condition", statements)
+	req := batchContextRead(f)
+	r, err := http.NewRequest(http.MethodGet, "/"+req.bucket+"/"+req.object, nil)
+	mustIAM(t, err)
+
+	checkGroups := func(cred auth.Credentials, want ...string) {
+		t.Helper()
+		p := batchJobPrincipal{
+			accessKey: cred.AccessKey, parentUser: cred.ParentUser,
+			temp: cred.IsTemp(), service: cred.IsServiceAccount(),
+			claims: cred.Claims, groups: cred.Groups,
+		}
+		for source, values := range map[string]map[string][]string{
+			"request": getConditionValues(r, "", cred),
+			"batch":   p.conditionValues(req),
+		} {
+			if got, ok := values["groups"]; ok != (len(want) > 0) || !slices.Equal(got, want) {
+				t.Errorf("%s groups for %s = %v (present %v), want %v", source, cred.AccessKey, got, ok, want)
+			}
+		}
+	}
+	checkRead := func(want bool) {
+		t.Helper()
+		allowed := f.sys.isAllowedLocally(policy.Args{
+			AccountName: user.AccessKey, Action: req.action, BucketName: req.bucket, ObjectName: req.object,
+			ConditionValues: getConditionValues(r, "", user),
+		})
+		if allowed != want {
+			t.Errorf("request allowed = %v, want %v", allowed, want)
+		}
+		if err := sub.authorize(f.ctx, req); (want && err != nil) || (!want && !isBatchJobAuthzError(err)) {
+			t.Errorf("batch authorization returned %v, want allowed = %v", err, want)
+		}
+	}
+
+	members := []string{user.AccessKey}
+	checkGroups(user)
+	checkRead(false)
+	_, err = f.sys.AddUsersToGroup(f.ctx, "readers", members)
+	mustIAM(t, err)
+	checkRead(true)
+	_, err = f.sys.SetGroupStatus(f.ctx, "readers", false)
+	mustIAM(t, err)
+	checkGroups(user)
+	checkRead(false)
+	_, err = f.sys.SetGroupStatus(f.ctx, "readers", true)
+	mustIAM(t, err)
+	checkGroups(user, "readers")
+	checkRead(true)
+
+	_, err = f.sys.AddUsersToGroup(f.ctx, "on-leave", members)
+	mustIAM(t, err)
+	checkGroups(user, "on-leave", "readers")
+	checkRead(false)
+
+	service := auth.Credentials{
+		AccessKey: "service", ParentUser: user.AccessKey,
+		Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType},
+	}
+	temp := auth.Credentials{
+		AccessKey: "session", ParentUser: user.AccessKey,
+		SessionToken: "session", Expiration: UTCNow().Add(time.Hour),
+	}
+	checkGroups(service, "on-leave", "readers")
+	checkGroups(temp, "on-leave", "readers")
+
+	// The disabled group must not be the first value for policy variables.
+	// Policy mapping separately denies access while a group is disabled.
+	_, err = f.sys.SetGroupStatus(f.ctx, "on-leave", false)
+	mustIAM(t, err)
+	checkGroups(user, "readers")
+	checkGroups(service, "readers")
+	checkRead(false)
+	_, err = f.sys.SetGroupStatus(f.ctx, "on-leave", true)
+	mustIAM(t, err)
+	checkGroups(user, "on-leave", "readers")
+	checkRead(false)
+
+	temp.Groups = []string{"team-z", "team-a"}
+	checkGroups(temp, "team-z", "team-a")
+	temp.Claims = map[string]any{"groups": "single"}
+	checkGroups(temp, "single")
+	temp.Claims["groups"] = []any{"second", "first"}
+	checkGroups(temp, "second", "first")
+	temp.Claims = map[string]any{"ldapgroups": "directory"}
+	checkGroups(temp, "directory")
+
+	_, err = f.sys.RemoveUsersFromGroup(f.ctx, "on-leave", members)
+	mustIAM(t, err)
+	checkGroups(service, "readers")
+	checkRead(true)
+	_, err = f.sys.RemoveUsersFromGroup(f.ctx, "readers", members)
+	mustIAM(t, err)
+	checkGroups(user)
+	checkRead(false)
+}
+
+func TestPolicyConditionGroupsLocalUsers(t *testing.T) {
+	backend := newIAMObjectStore(nil, MinIOUsersSysType)
+	sys := &IAMSys{store: &IAMStoreSys{IAMStorageAPI: backend}}
+	// The membership index alone does not establish a local identity.
+	root := globalActiveCred.AccessKey
+	for _, cred := range []auth.Credentials{
+		{AccessKey: root, SecretKey: "root-secret"},
+		{AccessKey: "local", SecretKey: "local-secret"},
+		{AccessKey: "disabled", SecretKey: "disabled-secret", Status: auth.AccountOff},
+		{
+			AccessKey: "service", SecretKey: "service-secret", ParentUser: "local",
+			Claims: map[string]any{iamPolicyClaimNameSA(): inheritedPolicyType},
+		},
+	} {
+		backend.iamUsersMap[cred.AccessKey] = newUserIdentity(cred)
+	}
+	backend.iamGroupsMap["staff"] = newGroupInfo([]string{root, "local", "disabled", "service", "virtual"})
+	backend.buildUserGroupMemberships()
+
+	if got := sys.policyConditionGroups("local"); !slices.Equal(got, []string{"staff"}) {
+		t.Fatalf("local groups = %v, want [staff]", got)
+	}
+	for _, name := range []string{"", root, "disabled", "service", "virtual"} {
+		if got := sys.policyConditionGroups(name); len(got) != 0 {
+			t.Errorf("unexpected local groups for %q: %v", name, got)
+		}
+	}
+	backend.usersSysType = LDAPUsersSysType
+	if got := sys.policyConditionGroups("local"); len(got) != 0 {
+		t.Errorf("unexpected local groups in LDAP mode: %v", got)
+	}
+	for _, unready := range []*IAMSys{nil, NewIAMSys()} {
+		if got := unready.policyConditionGroups("local"); len(got) != 0 {
+			t.Errorf("unexpected groups before initialization: %v", got)
+		}
+	}
+}
+
 func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 	nullVersionID, err := condition.NewNullFunc(condition.S3VersionID.ToKey(), true)
 	if err != nil {
@@ -326,13 +628,6 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 		t.Fatal("Null s3:versionid=true matched a request with versionId")
 	}
 
-	copySourceVersion := condValuesForRequest(t, "http://minio.local/bkt/copied", map[string]string{
-		xhttp.AmzCopySource: "/source-bucket/source-object?" + url.Values{xhttp.VersionID: {versionID}}.Encode(),
-	})
-	if got := copySourceVersion["versionid"]; !slices.Equal(got, []string{versionID}) {
-		t.Fatalf("copy source versionId was lost: got %v", got)
-	}
-
 	// The object layer trims the version before acting on it; the condition value
 	// must be the same effective string, or a padded ?versionId=V%20 would let a
 	// StringEquals/Deny on s3:versionid see a different value than the one deleted.
@@ -340,13 +635,6 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 		"http://minio.local/bkt/obj?"+url.Values{xhttp.VersionID: {versionID + " "}}.Encode(), nil)
 	if got := paddedVersion["versionid"]; !slices.Equal(got, []string{versionID}) {
 		t.Fatalf("a padded versionId was not trimmed to the effective value: got %v", got)
-	}
-
-	paddedCopySource := condValuesForRequest(t, "http://minio.local/bkt/copied", map[string]string{
-		xhttp.AmzCopySource: "/source-bucket/source-object?" + url.Values{xhttp.VersionID: {versionID + " "}}.Encode(),
-	})
-	if got := paddedCopySource["versionid"]; !slices.Equal(got, []string{versionID}) {
-		t.Fatalf("a padded copy source versionId was not trimmed: got %v", got)
 	}
 
 	// A whitespace-only versionId names no version once trimmed, exactly as the
@@ -358,6 +646,208 @@ func TestGetConditionValuesVersionIDPresence(t *testing.T) {
 	}
 	if !condition.NewFunctions(nullVersionID).Evaluate(blankVersion) {
 		t.Fatal("Null s3:versionid=true did not match a request whose versionId was only whitespace")
+	}
+}
+
+func TestCopySourceVersionConditions(t *testing.T) {
+	const version = "7f4b6b5f-bf25-4e98-95df-90cba8070dd8"
+	source := "/bkt/source?" + url.Values{xhttp.VersionID: {version + " "}}.Encode()
+	r := httptest.NewRequest(http.MethodPut, "/bkt/copied", nil)
+	r.Header.Set(xhttp.AmzCopySource, source)
+
+	// The header is a policy field in its own right. A request without a
+	// copy handler has no corresponding source version.
+	values := getConditionValues(r, "", auth.AnonymousCredentials)
+	if got := values[xhttp.AmzCopySource]; !slices.Equal(got, []string{source}) {
+		t.Errorf("copy source header = %q, want %q", got, source)
+	}
+	if got, ok := values["versionid"]; ok {
+		t.Errorf("unexpected versionid outside a copy: %q", got)
+	}
+
+	path, vid := parseCopySource(r)
+	if path != "/bkt/source" || vid != version {
+		t.Fatalf("copy source = %q version %q, want /bkt/source version %q", path, vid, version)
+	}
+	ctx, copyReq := withCopySourceVersion(t.Context(), r, vid)
+	for _, req := range []*http.Request{copyReq, copyReq.Clone(ctx)} {
+		got := buildAuthConditionValues(ctx, req, policy.PutObjectAction, "", "", auth.AnonymousCredentials, "", nil)["versionid"]
+		if !slices.Equal(got, []string{version}) {
+			t.Errorf("copy versionid = %q, want %q", got, version)
+		}
+	}
+
+	copyReq.URL.RawQuery = url.Values{xhttp.VersionID: {nullVersionID}}.Encode()
+	copyReq.Form = copyReq.URL.Query()
+	if got := getConditionValues(copyReq, "", auth.AnonymousCredentials)["versionid"]; !slices.Equal(got, []string{nullVersionID}) {
+		t.Errorf("explicit destination versionid = %q, want %q", got, nullVersionID)
+	}
+}
+
+func TestGetConditionValuesVersionIDCanonical(t *testing.T) {
+	const version = "7f4b6b5f-bf25-4e98-95df-90cba8070dd8"
+	const target = "http://minio.local/bkt/obj"
+	// An explicit object target takes precedence over a request-level version.
+	r, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Form = url.Values{xhttp.VersionID: {"8cde5204-d3f4-4db5-80d8-ebe0f9be39e8"}}
+	ctx := withObjectConditions(t.Context(), r)
+	p := batchJobPrincipal{accessKey: "user"}
+
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"canonical", version, version},
+		{"uppercase", strings.ToUpper(version), version},
+		{"compact", strings.ReplaceAll(version, "-", ""), version},
+		{"braces", "{" + version + "}", version},
+		{"urn", "urn:uuid:" + version, version},
+		{"zero UUID", "00000000-0000-0000-0000-000000000000", nullVersionID},
+		{"null", nullVersionID, nullVersionID},
+		{"unparsed", "not-a-uuid", "not-a-uuid"},
+		{"absent", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(source string, values map[string][]string) {
+				t.Helper()
+				got, ok := values["versionid"]
+				if tc.want == "" {
+					if ok {
+						t.Errorf("%s: expected absent versionid, got %q", source, got)
+					}
+					return
+				}
+				if !slices.Equal(got, []string{tc.want}) {
+					t.Errorf("%s: versionid = %q, want [%q]", source, got, tc.want)
+				}
+			}
+			query := url.Values{xhttp.VersionID: {tc.input}}.Encode()
+			check("query", condValuesForRequest(t, target+"?"+query, nil))
+			req := httptest.NewRequest(http.MethodPut, target, nil)
+			req.Header.Set(xhttp.AmzCopySource, "/bkt/source?"+query)
+			_, vid := parseCopySource(req)
+			_, req = withCopySourceVersion(t.Context(), req, vid)
+			check("copy source", getConditionValues(req, "", auth.Credentials{}))
+			check("object", buildAuthConditionValues(t.Context(), r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
+			check("shared", buildAuthConditionValues(ctx, r, deleteObjectAction(tc.input), tc.input, "", auth.Credentials{}, "", nil))
+			check("retention", buildAuthConditionValues(ctx, r, policy.GetObjectRetentionAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("legal hold", buildAuthConditionValues(ctx, r, policy.GetObjectLegalHoldAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("write retention", buildAuthConditionValues(ctx, r, policy.PutObjectRetentionAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("write legal hold", buildAuthConditionValues(ctx, r, policy.PutObjectLegalHoldAction, tc.input, "", auth.Credentials{}, "", nil))
+			check("batch", p.conditionValues(batchAuthzRequest{versionID: tc.input}))
+		})
+	}
+}
+
+func TestMultipartPostAuthConditions(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/bucket", nil)
+	r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+	r.Header.Set(xhttp.AmzSignatureV2, "signature")
+	form := http.Header{xhttp.AmzSignatureV2: {"signature"}}
+	unsigned := newPostUploadConditions(r, auth.Credentials{}, form)
+	for name, values := range map[string]map[string][]string{
+		"anonymous": getConditionValues(r, "", auth.Credentials{}),
+		"no form":   getConditionValues(r, "", auth.Credentials{AccessKey: "user"}),
+		"no signer": unsigned.forPostUpload(nil),
+	} {
+		for _, key := range []string{"authType", "signatureversion"} {
+			if got := values[key]; !slices.Equal(got, []string{""}) {
+				t.Errorf("%s: %s = %q, want a single empty value", name, key, got)
+			}
+		}
+	}
+}
+
+func TestPostUploadAuthConditions(t *testing.T) {
+	signer := auth.Credentials{AccessKey: "uploader"}
+	query := url.Values{xhttp.AmzCredential: {"test"}, xhttp.AmzDate: {UTCNow().Format(iso8601Format)}}
+	for _, tc := range []struct {
+		name    string
+		form    http.Header
+		version string
+	}{
+		{"V2", http.Header{xhttp.AmzSignatureV2: {"signature"}}, signV2Algorithm},
+		{"V4", http.Header{xhttp.AmzSignature: {"signature"}}, signV4Algorithm},
+		{"V2 precedence", http.Header{xhttp.AmzSignatureV2: {"signature"}, xhttp.AmzSignature: {"signature"}}, signV2Algorithm},
+	} {
+		for _, transport := range []struct {
+			name, authorization, query, payload string
+		}{
+			{"plain", "", "", ""},
+			{"header", signV4Algorithm + " test", "", unsignedPayload},
+			{"query", "", query.Encode(), unsignedPayload},
+			{"streaming header", "", "", streamingContentSHA256},
+		} {
+			t.Run(tc.name+"/"+transport.name, func(t *testing.T) {
+				r := httptest.NewRequest(http.MethodPost, "/bucket", nil)
+				r.Header.Set(xhttp.ContentType, "multipart/form-data; boundary=test")
+				if transport.authorization != "" {
+					r.Header.Set(xhttp.Authorization, transport.authorization)
+				}
+				if transport.payload != "" {
+					r.Header.Set(xhttp.AmzContentSha256, transport.payload)
+				}
+				r.URL.RawQuery = transport.query
+
+				conditions := newPostUploadConditions(r, signer, tc.form)
+				values := conditions.forPostUpload(nil)
+				for key, want := range map[string][]string{
+					"authType":                              {"POST"},
+					"signatureversion":                      {tc.version},
+					"signatureAge":                          nil,
+					strings.ToLower(xhttp.AmzContentSha256): nil,
+				} {
+					if got := resolvedConditionValues(values, key); !slices.Equal(got, want) {
+						t.Errorf("%s = %q, want %q", key, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPostUploadConditionValues(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Set(xhttp.AmzObjectTagging, "source=header")
+	r.Header.Set(xhttp.AmzStorageClass, "STANDARD")
+	r.Form = url.Values{xhttp.AmzStorageClass: {"REDUCED_REDUNDANCY"}}
+	form := make(http.Header)
+	form.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+	conditions := newPostUploadConditions(r, auth.Credentials{}, form)
+
+	// Reuse one request across destinations, as the handler does.
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+		keys     []string
+		team     []string
+		class    []string
+	}{
+		{"no fields", nil, nil, nil, nil},
+		{
+			"tag and class",
+			map[string]string{xhttp.AmzObjectTagging: "team=blue", xhttp.AmzStorageClass: "STANDARD"},
+			[]string{"team"},
+			[]string{"blue"},
+			[]string{"STANDARD"},
+		},
+		{"other tag", map[string]string{xhttp.AmzObjectTagging: "project=reports"}, []string{"project"}, nil, nil},
+		{"empty class", map[string]string{xhttp.AmzStorageClass: ""}, nil, nil, []string{""}},
+	} {
+		values := conditions.forPostUpload(tc.metadata)
+		for key, want := range map[string][]string{
+			condition.RequestObjectTagKeys.Name():       tc.keys,
+			"RequestObjectTag/team":                     tc.team,
+			"RequestObjectTag/source":                   nil,
+			condition.S3XAmzStorageClass.Name():         tc.class,
+			condition.S3XAmzServerSideEncryption.Name(): {xhttp.AmzEncryptionAES},
+		} {
+			if got := resolvedConditionValues(values, key); !slices.Equal(got, want) {
+				t.Errorf("%s: %s = %q, want %q", tc.name, key, got, want)
+			}
+		}
 	}
 }
 
@@ -692,6 +1182,42 @@ func TestGetConditionValuesSeparatesRequestAndExistingTags(t *testing.T) {
 	if len(got["ExistingObjectTag/new"]) != 0 || len(got["RequestObjectTag/old"]) != 0 {
 		t.Errorf("tag sources crossed: request new=%v, existing old=%v",
 			got["ExistingObjectTag/new"], got["RequestObjectTag/old"])
+	}
+}
+
+func TestObjectTagConditionKeysAreLiteral(t *testing.T) {
+	p := batchJobPrincipal{accessKey: "lowpriv"}
+	for _, key := range []string{"team//stage", "team/./stage", "team/../stage", "team/stage/"} {
+		header := map[string]string{xhttp.AmzObjectTagging: url.QueryEscape(key) + "=new"}
+		stored := url.QueryEscape(key) + "=old"
+		check := func(source string, values map[string][]string, prefix, want string) {
+			t.Helper()
+			name := prefix + "/" + key
+			if got := values[name]; !slices.Equal(got, []string{want}) {
+				t.Errorf("%s: %q = %v, want %q", source, name, got, want)
+			}
+			for k := range values {
+				if strings.HasPrefix(k, prefix+"/") && k != name {
+					t.Errorf("%s: unexpected condition %q for tag %q", source, k, key)
+				}
+			}
+			if prefix == "RequestObjectTag" && !slices.Equal(values["RequestObjectTagKeys"], []string{key}) {
+				t.Errorf("%s: RequestObjectTagKeys = %v, want %q", source, values["RequestObjectTagKeys"], key)
+			}
+		}
+
+		values := condValuesForRequestWithExistingTags(t, "http://minio.local/bkt/obj", header, stored)
+		check("HTTP", values, "RequestObjectTag", "new")
+		check("HTTP", values, "ExistingObjectTag", "old")
+
+		check("batch", p.conditionValues(batchAuthzRequest{tags: stored}), "ExistingObjectTag", "old")
+		reqs := pullAuthzRequests("bkt", "obj", "", false, ObjectOptions{UserDefined: header}, false, false)
+		if len(reqs) == 0 {
+			t.Fatal("missing pull authorization requests")
+		}
+		for _, req := range reqs {
+			check("pull", p.conditionValues(req), "RequestObjectTag", "new")
+		}
 	}
 }
 

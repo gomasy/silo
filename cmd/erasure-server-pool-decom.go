@@ -18,20 +18,26 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math/rand"
 	"net/http"
+	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/google/uuid"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/bucket/lifecycle"
 	"github.com/minio/minio/internal/logger"
@@ -39,6 +45,13 @@ import (
 	"github.com/pgsty/silo-pkg/v3/env"
 	"github.com/pgsty/silo-pkg/v3/workers"
 )
+
+// A bounded checkpoint of successful copies awaiting source verification.
+// It is exclusively for progress accounting and never authorizes deletion.
+type decomCheckpoint struct {
+	Object   string           `msg:"o"`
+	Versions map[string]int64 `msg:"v"`
+}
 
 // PoolDecommissionInfo currently decommissioning information
 type PoolDecommissionInfo struct {
@@ -62,6 +75,9 @@ type PoolDecommissionInfo struct {
 	Prefix string `json:"-" msg:"pfx"`
 	Object string `json:"-" msg:"obj"`
 
+	// Pending belongs to Bucket and excludes versions already counted.
+	Pending []decomCheckpoint `json:"-" msg:"pending,omitempty"`
+
 	// Verbose information
 	ItemsDecommissioned     int64 `json:"objectsDecommissioned" msg:"id"`
 	ItemsDecommissionFailed int64 `json:"objectsDecommissionedFailed" msg:"idf"`
@@ -74,24 +90,14 @@ func (pd *PoolDecommissionInfo) Clone() *PoolDecommissionInfo {
 	if pd == nil {
 		return nil
 	}
-	return &PoolDecommissionInfo{
-		StartTime:               pd.StartTime,
-		StartSize:               pd.StartSize,
-		TotalSize:               pd.TotalSize,
-		CurrentSize:             pd.CurrentSize,
-		Complete:                pd.Complete,
-		Failed:                  pd.Failed,
-		Canceled:                pd.Canceled,
-		QueuedBuckets:           pd.QueuedBuckets,
-		DecommissionedBuckets:   pd.DecommissionedBuckets,
-		Bucket:                  pd.Bucket,
-		Prefix:                  pd.Prefix,
-		Object:                  pd.Object,
-		ItemsDecommissioned:     pd.ItemsDecommissioned,
-		ItemsDecommissionFailed: pd.ItemsDecommissionFailed,
-		BytesDone:               pd.BytesDone,
-		BytesFailed:             pd.BytesFailed,
+	clone := *pd
+	clone.QueuedBuckets = slices.Clone(pd.QueuedBuckets)
+	clone.DecommissionedBuckets = slices.Clone(pd.DecommissionedBuckets)
+	clone.Pending = slices.Clone(pd.Pending)
+	for i := range clone.Pending {
+		clone.Pending[i].Versions = maps.Clone(pd.Pending[i].Versions)
 	}
+	return &clone
 }
 
 // bucketPop should be called when a bucket is done decommissioning.
@@ -115,7 +121,11 @@ func (pd *PoolDecommissionInfo) bucketPop(bucket string) bool {
 }
 
 func (pd *PoolDecommissionInfo) isBucketDecommissioned(bucket string) bool {
-	return slices.Contains(pd.DecommissionedBuckets, bucket)
+	return pd != nil && slices.Contains(pd.DecommissionedBuckets, bucket)
+}
+
+func (pd *PoolDecommissionInfo) isRunning() bool {
+	return pd != nil && !pd.Complete && !pd.Failed && !pd.Canceled
 }
 
 func (pd *PoolDecommissionInfo) bucketPush(bucket decomBucketInfo) {
@@ -274,6 +284,10 @@ func (db decomBucketInfo) String() string {
 	return pathJoin(db.Name, db.Prefix)
 }
 
+func (db decomBucketInfo) isBucketMetadata() bool {
+	return db.Name == minioMetaBucket && db.Prefix == bucketMetaPrefix
+}
+
 func (p *poolMeta) QueueBuckets(idx int, buckets []decomBucketInfo) {
 	// add new queued buckets
 	for _, bucket := range buckets {
@@ -285,15 +299,13 @@ var (
 	errDecommissionAlreadyRunning = errors.New("decommission is already in progress")
 	errDecommissionComplete       = errors.New("decommission is complete, please remove the servers from command-line")
 	errDecommissionNotStarted     = errors.New("decommission is not in progress")
+	errDecommissionLastActivePool = errors.New("at least one pool must remain active during decommissioning")
 )
 
 func (p *poolMeta) Decommission(idx int, pi poolSpaceInfo) error {
 	// Return an error when there is decommission on going - the user needs
 	// to explicitly cancel it first in order to restart decommissioning again.
-	if p.Pools[idx].Decommission != nil &&
-		!p.Pools[idx].Decommission.Complete &&
-		!p.Pools[idx].Decommission.Failed &&
-		!p.Pools[idx].Decommission.Canceled {
+	if p.Pools[idx].Decommission.isRunning() {
 		return errDecommissionAlreadyRunning
 	}
 
@@ -431,24 +443,6 @@ func (p *poolMeta) CountItem(idx int, size int64, failed bool) {
 	p.Pools[idx].Decommission = pd
 }
 
-func (p *poolMeta) updateAfter(ctx context.Context, idx int, pools []*erasureSets, duration time.Duration) (bool, error) {
-	if p.Pools[idx].Decommission == nil {
-		return false, errInvalidArgument
-	}
-	now := UTCNow()
-	if now.Sub(p.Pools[idx].LastUpdate) >= duration {
-		if serverDebugLog {
-			console.Debugf("decommission: persisting poolMeta on drive: threshold:%s, poolMeta:%#v\n", now.Sub(p.Pools[idx].LastUpdate), p.Pools[idx])
-		}
-		p.Pools[idx].LastUpdate = now
-		if err := p.save(ctx, pools); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	return false, nil
-}
-
 func (p poolMeta) save(ctx context.Context, pools []*erasureSets) error {
 	if p.dontSave {
 		return nil
@@ -478,6 +472,7 @@ func (p poolMeta) save(ctx context.Context, pools []*erasureSets) error {
 
 const (
 	poolMetaName      = "pool.bin"
+	poolMetaLockName  = poolMetaName + ".lock"
 	poolMetaFormat    = 1
 	poolMetaVersionV1 = 1
 	poolMetaVersion   = poolMetaVersionV1
@@ -502,7 +497,8 @@ func (z *erasureServerPools) Init(ctx context.Context) error {
 		return err
 	}
 
-	// if no update is needed return right away.
+	resumeRunning := meta.isDecommissionRunning()
+
 	if !update {
 		z.poolMetaMutex.Lock()
 		z.poolMeta = meta
@@ -537,7 +533,11 @@ func (z *erasureServerPools) Init(ctx context.Context) error {
 			for {
 				if err := z.Decommission(ctx, poolIndices...); err != nil {
 					if errors.Is(err, errDecommissionAlreadyRunning) {
-						// A previous decommission running found restart it.
+						// A conflict while retrying only failed pools belongs to
+						// a new decommission started during the startup delay.
+						if !resumeRunning {
+							return
+						}
 						for _, idx := range poolIndices {
 							z.doDecommissionInRoutine(ctx, idx)
 						}
@@ -590,16 +590,15 @@ func newPoolMeta(z *erasureServerPools, prevMeta poolMeta) poolMeta {
 func (z *erasureServerPools) IsDecommissionRunning() bool {
 	z.poolMetaMutex.RLock()
 	defer z.poolMetaMutex.RUnlock()
-	meta := z.poolMeta
-	for _, pool := range meta.Pools {
-		if pool.Decommission != nil &&
-			!pool.Decommission.Complete &&
-			!pool.Decommission.Failed &&
-			!pool.Decommission.Canceled {
+	return z.poolMeta.isDecommissionRunning()
+}
+
+func (p poolMeta) isDecommissionRunning() bool {
+	for _, pool := range p.Pools {
+		if pool.Decommission.isRunning() {
 			return true
 		}
 	}
-
 	return false
 }
 
@@ -616,6 +615,43 @@ func (v versionsSorter) reverse() {
 	sort.Slice(v, func(i, j int) bool {
 		return v[i].ModTime.Before(v[j].ModTime)
 	})
+}
+
+// isSetLocalCache identifies rebuildable objects written directly to a set.
+// The scanner writes on every set. listAndSave selects a set by listing ID.
+// Neither can be migrated or checked for absence by hashing its object path.
+func isSetLocalCache(bucket, object string) bool {
+	if bucket != minioMetaBucket {
+		return false
+	}
+	name, ok := strings.CutPrefix(object, bucketMetaPrefix+SlashSeparator)
+	if !ok {
+		return false
+	}
+	b, leaf, nested := strings.Cut(name, SlashSeparator)
+	if !nested {
+		return strings.TrimSuffix(name, ".bkp") == dataUsageCacheName
+	}
+	if strings.TrimSuffix(leaf, ".bkp") == dataUsageCacheName {
+		return !isReservedOrInvalidBucket(b, false)
+	}
+	rest, ok := strings.CutPrefix(leaf, metacachePrefix+SlashSeparator)
+	if !ok || isReservedOrInvalidBucket(b, false) {
+		return false
+	}
+	// Round-trip through the writer's format. Never exempt a whole prefix,
+	// a nonstandard listing ID or a persistent key below a cache block.
+	id, part, ok := strings.Cut(rest, SlashSeparator+"block-")
+	if !ok {
+		return false
+	}
+	u, err := uuid.Parse(id)
+	if err != nil || u.Version() != 4 || u.Variant() != uuid.RFC4122 {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(part, ".s2"))
+	o := listPathOptions{Bucket: b, ID: u.String()}
+	return err == nil && n >= 0 && o.objectPath(n) == object
 }
 
 func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi decomBucketInfo, fn func(entry metaCacheEntry)) error {
@@ -639,6 +675,7 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 		bucket:         bi.Name,
 		path:           bi.Prefix,
 		recursive:      true,
+		skipSetCaches:  bi.isBucketMetadata(),
 		forwardTo:      "",
 		minDisks:       listingQuorum,
 		reportNotFound: false,
@@ -654,13 +691,116 @@ func (set *erasureObjects) listObjectsToDecommission(ctx context.Context, bi dec
 	return err
 }
 
-// decommissionPool moves bucket bi out of pool idx. A key below another key
-// ("k/b" under "k") is a directory inside the directory of that key, and the
-// listing does not descend into the directory of an object: a walk sees "k/b"
-// only once "k" has left the pool. The walk is repeated while it removes
-// source versions, so each pass moves the keys that the previous one
-// uncovered. Each repeat needs a version removed from the pool, which takes
-// no new writes, so the repeats end.
+// resumeDecommissionRetirement handles an interruption after removing the
+// source shards but before publishing the source xl.meta change. A concurrent
+// application delete is also reported as NotFound. Never authorize retirement
+// on the basis of that error or a destination metadata lookup alone.
+//
+// Limit recovery to an unambiguous two-pool move of a single, immutable
+// plain PUT. Leave other cases for the existing post-walk verification.
+func (z *erasureServerPools) resumeDecommissionRetirement(ctx context.Context, source int, bucket string, version FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(z.serverPools) != 2 || isMinioMetaBucketName(bucket) || normalizeVersionID(version.VersionID) == nullVersionID ||
+		version.Size <= 0 || version.Deleted || version.IsRemote() || version.InlineData() || len(version.Parts) != 1 {
+		return nil
+	}
+	object := encodeDirObject(version.Name)
+	lock := z.NewNSLock(bucket, object)
+	lkctx, err := lock.GetLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock(lkctx)
+	ctx = lkctx.Context()
+	if !z.IsSuspended(source) || z.IsSuspended(1-source) {
+		return nil
+	}
+
+	// Use metadata-only reads to see the source version even though
+	// ReadVersion with ReadData can return NotFound for a missing shard.
+	src := z.serverPools[source].getHashedSet(object).getDisks()
+	dst := z.serverPools[1-source].getHashedSet(object).getDisks()
+	if len(src) == 0 || len(src) != len(dst) {
+		return nil
+	}
+	vid := version.VersionID
+	metas, errs := readAllFileInfo(ctx, src, "", bucket, object, vid, false, false)
+	for i, fi := range metas {
+		if errs[i] != nil || fi.VersionID != vid || fi.NumVersions != 1 || fi.InlineData() || !fi.ModTime.Equal(version.ModTime) {
+			return nil
+		}
+	}
+	ref, digests, err := healETagQuorum(metas[0], metas, errs)
+	if err != nil {
+		return nil
+	}
+	_, missing := readAllFileInfo(ctx, src, "", bucket, object, vid, true, false)
+	if countErrs(missing, errFileNotFound) != len(src) {
+		return nil
+	}
+
+	ok, err := z.verifyDecomDestination(ctx, source, bucket, object, dst, ref, digests, true)
+	if !ok {
+		return err
+	}
+	return z.retireMovedVersionsLocked(ctx, bucket, object, source, []FileInfo{ref}, nil)
+}
+
+// Verify the destination under the object lock using the original payload
+// digests, not just an ETag copied into destination metadata.
+func (z *erasureServerPools) verifyDecomDestination(ctx context.Context, source int, bucket, object string, dst []StorageAPI, ref FileInfo, digests []healDigest, inline bool) (bool, error) {
+	// Only the inline flag and drive-local fields may differ. Verify the
+	// destination bytes against the original ETag and any stored checksum.
+	vid := ref.VersionID
+	copies, errs := readAllFileInfo(ctx, dst, "", bucket, object, vid, true, false)
+	want := healObjectIdentity(ref)
+	want.Metadata = maps.Clone(want.Metadata)
+	delete(want.Metadata, ReservedMetadataPrefixLower+"inline-data")
+	for i, fi := range copies {
+		if errs[i] != nil || (inline && (!fi.InlineData() || len(fi.Data) == 0)) || !fi.ModTime.Equal(ref.ModTime) ||
+			fi.Erasure.Index != ref.Erasure.Distribution[i] {
+			return false, nil
+		}
+		got := healObjectIdentity(fi)
+		got.Metadata = maps.Clone(got.Metadata)
+		delete(got.Metadata, ReservedMetadataPrefixLower+"inline-data")
+		if !reflect.DeepEqual(got, want) {
+			return false, nil
+		}
+	}
+	gr, err := z.serverPools[1-source].GetObjectNInfo(ctx, bucket, object, nil, nil, ObjectOptions{
+		VersionID: vid, NoLock: true, NoDecryption: true, NoAuditLog: true,
+	})
+	if err != nil {
+		return false, err
+	}
+	defer gr.Close()
+	writers := make([]io.Writer, len(digests))
+	for i := range digests {
+		writers[i] = digests[i].Hash
+	}
+	n, err := io.Copy(io.MultiWriter(writers...), gr)
+	if err != nil {
+		return false, err
+	}
+	if n != ref.Size {
+		return false, errHealInconsistent
+	}
+	for _, d := range digests {
+		if !bytes.Equal(d.Sum(nil), d.want) {
+			return false, errHealInconsistent
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// decommissionPool repeats the walk while persistent versions leave the
+// source. A pass can miss a late child or one hidden by an older peer's walk.
 func (z *erasureServerPools) decommissionPool(ctx context.Context, idx int, pool *erasureSets, bi decomBucketInfo) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -693,7 +833,13 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 
 	// Each decom worker needs one List() goroutine/worker
 	// add that many extra workers.
-	workerSize += len(pool.sets)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	batch := &decomBatch{z: z, source: idx, bucket: bi.Name, workers: max(1, workerSize), cancel: cancel}
+	if err := z.resumeDecomProgress(ctx, idx); err != nil {
+		return 0, err
+	}
+	workerSize = batch.workers + len(pool.sets)
 
 	var removed atomic.Int64
 	var verifyErr error
@@ -712,8 +858,7 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 	for setIdx, set := range pool.sets {
 		decommissionEntry := func(entry metaCacheEntry) {
 			defer wk.Give()
-
-			if entry.isDir() {
+			if ctx.Err() != nil {
 				return
 			}
 
@@ -728,6 +873,20 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 
 			var candidates []FileInfo
 			var expired []migrationExpiredVersion
+			progress := decomCheckpoint{Object: entry.name, Versions: make(map[string]int64)}
+			finished := make(map[string]func(int64, error))
+			record := func(version FileInfo, failed bool, stop func(int64, error)) {
+				if !failed {
+					vid := normalizeVersionID(version.VersionID)
+					progress.Versions[vid] = version.Size
+					finished[vid] = stop
+					candidates = append(candidates, version)
+				} else if ctx.Err() == nil {
+					z.poolMetaMutex.Lock()
+					z.poolMeta.CountItem(idx, version.Size, true)
+					z.poolMetaMutex.Unlock()
+				}
+			}
 			// The key's history in all pools, read once for its versions.
 			var history migrationHistory
 			for _, version := range fivs.Versions {
@@ -780,17 +939,11 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 							continue
 						}
 					}
-					stopFn(version.Size, err)
 					if err != nil {
+						stopFn(version.Size, err)
 						decomLogIf(ctx, err)
-						failure = true
 					}
-					z.poolMetaMutex.Lock()
-					z.poolMeta.CountItem(idx, 0, failure)
-					z.poolMetaMutex.Unlock()
-					if !failure {
-						candidates = append(candidates, version)
-					}
+					record(version, err != nil, stopFn)
 					auditLogDecom(ctx, "DecomCopyDeleteMarker", bi.Name, version.Name, versionID, err)
 					continue
 				}
@@ -812,9 +965,9 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 							ignore = true
 							stopFn(0, nil)
 						}
-						if !ignore {
+						if !ignore && err != nil {
 							stopFn(version.Size, err)
-							failure = err != nil
+							failure = true
 							decomLogIf(ctx, err)
 						}
 						break
@@ -831,19 +984,11 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 							NoAuditLog:   true,
 						})
 					if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
-						// object deleted by the application, nothing to do here we move on.
+						err = z.resumeDecommissionRetirement(ctx, idx, bi.Name, version)
+						decomLogIf(ctx, err)
 						ignore = true
-						stopFn(0, nil)
+						stopFn(0, err)
 						break
-					}
-					if err != nil && !ignore {
-						// if usage-cache.bin is not readable log and ignore it.
-						if bi.Name == minioMetaBucket && strings.Contains(version.Name, dataUsageCacheName) {
-							ignore = true
-							stopFn(version.Size, err)
-							decomLogIf(ctx, err)
-							break
-						}
 					}
 					if err != nil {
 						failure = true
@@ -862,75 +1007,83 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 						decomLogIf(ctx, err)
 						continue
 					}
-					stopFn(version.Size, nil)
 					failure = false
 					break
 				}
 				if ignore {
 					continue
 				}
-				z.poolMetaMutex.Lock()
-				z.poolMeta.CountItem(idx, version.Size, failure)
-				z.poolMetaMutex.Unlock()
+				record(version, failure, stopFn)
 				if failure {
 					break // break out on first error
 				}
-				candidates = append(candidates, version)
 			}
 
-			// Retire only successful moves and eligible expiries. A concurrently
-			// deleted or failed sibling must not strand the successful copies.
-			// Skipped versions are checked for absence, never purged here.
-			{
+			// Persist copied IDs in batches before retiring any source.
+			// Keep all existing lifecycle, ownership and read-quorum checks.
+			batch.add(ctx, len(entry.metadata), progress, func() (map[string]struct{}, error) {
 				stopFn := globalDecommissionMetrics.log(decomMetricDecommissionRemoveObject, idx, bi.Name, entry.name)
 				err := z.retireMovedVersions(ctx, bi.Name, entry.name, idx, candidates, expired)
 				if err == nil {
 					err = z.removeFreeVersions(ctx, bi.Name, entry.name, idx, fivs.FreeVersions)
 				}
-				// One metadata-only read of each source drive per entry, regardless
-				// of its version count. No read error can become progress or trigger
-				// another walk; leave the bucket queued for an explicit retry.
-				snapshot := slices.Concat(fivs.Versions, fivs.FreeVersions)
-				n, countErr := z.countAbsentMigrationVersions(ctx, bi.Name, entry.name, idx, snapshot)
+				absent := migrationVersionIDs(fivs.Versions)
+				for _, fv := range fivs.FreeVersions {
+					absent[normalizeVersionID(fv.VersionID)] = struct{}{}
+				}
+				n, countErr := z.checkMigrationAbsence(ctx, bi.Name, entry.name, idx, absent, false)
 				removed.Add(int64(n))
-				// The disposable usage cache is also excluded by the final
-				// verification. Its unreadability still never counts as progress.
-				if countErr != nil && (bi.Name != minioMetaBucket || !strings.Contains(entry.name, dataUsageCacheName)) {
-					verifyOnce.Do(func() { verifyErr = countErr })
-					if err == nil {
-						err = countErr
-					}
+				if countErr != nil && err == nil {
+					err = countErr
 				}
 				stopFn(0, err)
 				auditLogDecom(ctx, "DecomDeleteObject", bi.Name, entry.name, "", err)
 				if err != nil {
 					decomLogIf(ctx, err)
 				}
-			}
-			z.poolMetaMutex.Lock()
-			z.poolMeta.TrackCurrentBucketObject(idx, bi.Name, entry.name)
-			ok, err := z.poolMeta.updateAfter(ctx, idx, z.serverPools, 30*time.Second)
-			decomLogIf(ctx, err)
-			if ok {
-				globalNotificationSys.ReloadPoolMeta(ctx)
-			}
-			z.poolMetaMutex.Unlock()
+				if countErr == nil {
+					for id, done := range finished {
+						if _, ok := absent[id]; ok {
+							done(progress.Versions[id], nil)
+						}
+					}
+				}
+				return absent, countErr
+			})
 		}
 
 		wk.Take()
 		go func(setIdx int) {
 			defer wk.Give()
-			// We will perpetually retry listing if it fails, since we cannot
-			// possibly give up in this matter
 			for !contextCanceled(ctx) {
 				err := set.listObjectsToDecommission(ctx, bi,
 					func(entry metaCacheEntry) {
+						// Older peers can still send cache entries.
+						if entry.isDir() || isSetLocalCache(bi.Name, entry.name) {
+							return
+						}
+						// Copy checks, retirement and progress all use the hash set.
+						// Never let a version found elsewhere act on that set's key.
+						if want := pool.getHashedSetIndex(encodeDirObject(entry.name)); want != setIdx {
+							verifyOnce.Do(func() {
+								verifyErr = fmt.Errorf("cannot decommission %s/%s: found on set %d, expected set %d", bi.Name, entry.name, setIdx+1, want+1)
+							})
+							return
+						}
 						wk.Take()
 						go decommissionEntry(entry)
 					},
 				)
 				if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errVolumeNotFound) {
 					break
+				}
+				// Older peers can stop at the same corrupt cache on every
+				// walk. Leave this prefix queued for retry after recovery.
+				if bi.isBucketMetadata() {
+					verifyOnce.Do(func() {
+						verifyErr = fmt.Errorf("cannot list %s on set %d: %w", bi, setIdx+1, err)
+					})
+					return
 				}
 				setN := humanize.Ordinal(setIdx + 1)
 				retryDur := time.Duration(rand.Float64() * float64(5*time.Second))
@@ -944,6 +1097,9 @@ func (z *erasureServerPools) decommissionPoolWalk(ctx context.Context, idx int, 
 		}(setIdx)
 	}
 	wk.Wait()
+	if err := batch.flush(ctx); err != nil {
+		return removed.Load(), err
+	}
 	if err := ctx.Err(); err != nil {
 		return removed.Load(), err
 	}
@@ -1017,6 +1173,11 @@ func (z *erasureServerPools) decommissionInBackground(ctx context.Context, idx i
 	}
 	for _, bucket := range pending {
 		z.poolMetaMutex.RLock()
+		if !z.poolMeta.IsSuspended(idx) {
+			// The copied queue no longer belongs to a decommission.
+			z.poolMetaMutex.RUnlock()
+			return nil
+		}
 		isDecommissioned := z.poolMeta.isBucketDecommissioned(idx, bucket.String())
 		z.poolMetaMutex.RUnlock()
 		if isDecommissioned {
@@ -1040,6 +1201,15 @@ func (z *erasureServerPools) decommissionInBackground(ctx context.Context, idx i
 			stopFn(0, err)
 			if contextCanceled(ctx) {
 				return ctx.Err()
+			}
+			// Do not let another bucket take over the tracker while a
+			// checkpoint from this one is still unverified.
+			z.poolMetaMutex.RLock()
+			pd := z.poolMeta.Pools[idx].Decommission
+			unverified := pd != nil && len(pd.Pending) != 0
+			z.poolMetaMutex.RUnlock()
+			if unverified {
+				return err
 			}
 			failed(bucket, err)
 			continue
@@ -1102,8 +1272,8 @@ func (z *erasureServerPools) removeFreeVersions(ctx context.Context, bucket, obj
 	return nil
 }
 
-// checkAfterDecomBucket verifies that a source bucket's online drives are empty
-// before it is removed from the resumable decommission queue. ILM decisions
+// checkAfterDecomBucket verifies that no persistent objects remain on the
+// online source drives before removing a bucket from the queue. ILM decisions
 // are deliberately not treated as an exemption: an expired version remains
 // until the expiry path has performed its logical delete, replication, and
 // tier cleanup.
@@ -1149,10 +1319,11 @@ func (z *erasureServerPools) checkAfterDecomBucket(ctx context.Context, idx int,
 				}
 				for _, entry := range entries {
 					name := pathJoin(dir, entry)
-					if bi.Name == minioMetaBucket && strings.Contains(name, dataUsageCacheName) {
-						continue
-					}
 					if entry == xlStorageFormatFile || entry == xlStorageFormatFileV1 {
+						// Exempt only the cache's own metadata, never its descendants.
+						if isSetLocalCache(bi.Name, strings.TrimSuffix(dir, SlashSeparator)) {
+							continue
+						}
 						return fmt.Errorf("object metadata %s remains in bucket %s after decommissioning", name, bi.Name)
 					}
 					if strings.HasSuffix(entry, SlashSeparator) {
@@ -1186,24 +1357,36 @@ func (z *erasureServerPools) checkAfterDecom(ctx context.Context, idx int) error
 }
 
 func (z *erasureServerPools) doDecommissionInRoutine(ctx context.Context, idx int) {
+	dctx, cancel := context.WithCancel(GlobalContext)
+	defer cancel()
 	z.poolMetaMutex.Lock()
-	var dctx context.Context
-	dctx, z.decommissionCancelers[idx] = context.WithCancel(GlobalContext)
+	z.decommissionCancelers[idx] = cancel
 	z.poolMetaMutex.Unlock()
 
 	// Generate an empty request info so it can be directly modified later by audit
 	dctx = logger.SetReqInfo(dctx, &logger.ReqInfo{})
 
 	if err := z.decommissionInBackground(dctx, idx); err != nil {
+		if dctx.Err() != nil {
+			// Shutdown leaves the last durable checkpoint resumable.
+			// Administrative cancellation has already saved its decision.
+			return
+		}
 		decomLogIf(GlobalContext, err)
 		decomLogIf(GlobalContext, z.DecommissionFailed(dctx, idx))
 		return
 	}
 
-	z.poolMetaMutex.Lock()
-	failed := z.poolMeta.Pools[idx].Decommission.ItemsDecommissionFailed > 0 || contextCanceled(dctx)
+	z.poolMetaMutex.RLock()
+	pd := z.poolMeta.Pools[idx].Decommission
+	if pd == nil {
+		// A peer reload removed the record. There is nothing to finalize.
+		z.poolMetaMutex.RUnlock()
+		return
+	}
+	failed := pd.ItemsDecommissionFailed > 0 || contextCanceled(dctx)
 	poolCmdLine := z.poolMeta.Pools[idx].CmdLine
-	z.poolMetaMutex.Unlock()
+	z.poolMetaMutex.RUnlock()
 
 	if !failed {
 		decomLogEvent(dctx, "Decommissioning complete for pool '%s', verifying for any pending objects", poolCmdLine)
@@ -1316,16 +1499,28 @@ func (z *erasureServerPools) Status(ctx context.Context, idx int) (PoolStatus, e
 	return poolInfo, nil
 }
 
-func (z *erasureServerPools) ReloadPoolMeta(ctx context.Context) (err error) {
-	meta := poolMeta{}
-
-	if err = meta.load(ctx, z.serverPools[0], z.serverPools); err != nil {
-		return err
-	}
-
+func (z *erasureServerPools) ReloadPoolMeta(ctx context.Context) error {
 	z.poolMetaMutex.Lock()
 	defer z.poolMetaMutex.Unlock()
+	return z.reloadPoolMetaLocked(ctx)
+}
 
+// Hold poolMetaMutex across both the read and the installation so a delayed
+// reload cannot replace a start saved locally in between.
+func (z *erasureServerPools) reloadPoolMetaLocked(ctx context.Context) error {
+	var meta poolMeta
+	if err := meta.load(ctx, z.serverPools[0], z.serverPools); err != nil {
+		return err
+	}
+	if len(meta.Pools) == 0 {
+		// Keep the initialized metadata when there is no snapshot yet.
+		return nil
+	}
+	if !slices.EqualFunc(meta.Pools, z.serverPools, func(p PoolStatus, s *erasureSets) bool {
+		return p.CmdLine == s.endpoints.CmdLine
+	}) {
+		return errors.New("pool metadata does not match the configured pools")
+	}
 	z.poolMeta = meta
 	return nil
 }
@@ -1472,28 +1667,76 @@ func (z *erasureServerPools) StartDecommission(ctx context.Context, indices ...i
 		}
 	}
 
+	// Starts for different pools can run on different nodes. Serialize the
+	// read and write of the full snapshot using a separate namespace lock,
+	// since load and save take their own locks on pool.bin.
+	lock := z.NewNSLock(minioMetaBucket, poolMetaLockName)
+	lkctx, err := lock.GetLock(ctx, globalOperationTimeout)
+	if err != nil {
+		return err
+	}
+	defer lock.Unlock(lkctx)
+	ctx = lkctx.Context()
+
+	if err := z.saveDecommissionStart(ctx, indices, decomBuckets); err != nil {
+		return err
+	}
+	// Peers may need our metadata mutex for a reciprocal reload.
+	globalNotificationSys.ReloadPoolMeta(ctx)
+	return nil
+}
+
+func (z *erasureServerPools) saveDecommissionStart(ctx context.Context, indices []int, decomBuckets []decomBucketInfo) error {
 	z.poolMetaMutex.Lock()
 	defer z.poolMetaMutex.Unlock()
 
+	// Local progress may be newer than the last checkpoint.
+	if z.poolMeta.isDecommissionRunning() {
+		return errDecommissionAlreadyRunning
+	}
+	if err := z.reloadPoolMetaLocked(ctx); err != nil {
+		return err
+	}
+	if z.poolMeta.isDecommissionRunning() {
+		return errDecommissionAlreadyRunning
+	}
+
+	// Check the entire batch before suspending any pool. Canceled and failed
+	// decommissions leave their pools suspended, even when resumed later.
+	var active, selected int
+	for idx := range z.serverPools {
+		if z.poolMeta.IsSuspended(idx) {
+			continue
+		}
+		active++
+		if slices.Contains(indices, idx) {
+			selected++
+		}
+	}
+	if active > 0 && selected == active {
+		return errDecommissionLastActivePool
+	}
+
+	// Stage the whole batch so a rejected start cannot leave a running
+	// record in memory. Decommission replaces each selected record.
+	next := z.poolMeta
+	next.Pools = slices.Clone(next.Pools)
 	for _, idx := range indices {
 		pi, err := z.getDecommissionPoolSpaceInfo(idx)
 		if err != nil {
 			return err
 		}
 
-		if err = z.poolMeta.Decommission(idx, pi); err != nil {
+		if err = next.Decommission(idx, pi); err != nil {
 			return err
 		}
-
-		z.poolMeta.QueueBuckets(idx, decomBuckets)
+		next.QueueBuckets(idx, decomBuckets)
 	}
 
-	if err = z.poolMeta.save(ctx, z.serverPools); err != nil {
+	if err := next.save(ctx, z.serverPools); err != nil {
 		return err
 	}
-
-	globalNotificationSys.ReloadPoolMeta(ctx)
-
+	z.poolMeta = next
 	return nil
 }
 

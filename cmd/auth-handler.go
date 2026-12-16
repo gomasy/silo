@@ -22,7 +22,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"io"
 	"mime"
@@ -31,6 +30,7 @@ import (
 	"strings"
 
 	"github.com/minio/minio/internal/auth"
+	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/etag"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
@@ -38,6 +38,7 @@ import (
 	"github.com/minio/minio/internal/logger"
 	"github.com/minio/minio/internal/mcontext"
 	"github.com/pgsty/silo-pkg/v3/policy"
+	"github.com/pgsty/silo-pkg/v3/policy/condition"
 )
 
 // Verify if request has JWT.
@@ -186,19 +187,42 @@ func checkAdminRequestAuth(ctx context.Context, r *http.Request, action policy.A
 	if s3Err != ErrNone {
 		return cred, s3Err
 	}
-	if globalIAMSys.IsAllowed(policy.Args{
+	if !adminActionAllowed(r, cred, owner, action, "") {
+		return cred, ErrAccessDenied
+	}
+	return cred, ErrNone
+}
+
+// adminActionAllowed passes the effective bucket to IAM for resource-scoped actions.
+func adminActionAllowed(r *http.Request, cred auth.Credentials, owner bool, action policy.AdminAction, bucket string) bool {
+	return globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
 		Action:          policy.Action(action),
+		BucketName:      bucket,
 		ConditionValues: getConditionValues(r, "", cred),
 		IsOwner:         owner,
 		Claims:          cred.Claims,
-	}) {
-		// Request is allowed return the appropriate access key.
-		return cred, ErrNone
-	}
+	})
+}
 
-	return cred, ErrAccessDenied
+// streamCredential refreshes the identity of an already authenticated stream.
+// Its signing key must still match, but the original request timestamp and
+// body are only verified when the stream opens.
+func streamCredential(r *http.Request, signed auth.Credentials) (auth.Credentials, bool, APIErrorCode) {
+	cred, owner, code := checkKeyValid(r, signed.AccessKey)
+	if code != ErrNone {
+		return auth.Credentials{}, false, code
+	}
+	if subtle.ConstantTimeCompare([]byte(cred.SecretKey), []byte(signed.SecretKey)) != 1 {
+		return auth.Credentials{}, false, ErrSignatureDoesNotMatch
+	}
+	return cred, owner, ErrNone
+}
+
+func adminStreamAllowed(r *http.Request, signed auth.Credentials, action policy.AdminAction) bool {
+	cred, owner, code := streamCredential(r, signed)
+	return code == ErrNone && adminActionAllowed(r, cred, owner, action, "")
 }
 
 // Fetch the security token set by the client.
@@ -364,6 +388,10 @@ func authenticateRequest(ctx context.Context, r *http.Request, action policy.Act
 		if s3Err = isReqAuthenticatedV2(r); s3Err != ErrNone {
 			return s3Err
 		}
+		// Signature V2 covers Content-MD5 only.
+		if s3Err = prepareRequestBody(ctx, r, false); s3Err != ErrNone {
+			return s3Err
+		}
 		cred, owner, s3Err = getReqAccessKeyV2(r)
 	case authTypeSigned, authTypePresigned:
 		region := globalSite.Region()
@@ -387,9 +415,13 @@ func authenticateRequest(ctx context.Context, r *http.Request, action policy.Act
 	// region is valid only for CreateBucketAction.
 	var region string
 	if action == policy.CreateBucketAction {
-		// To extract region from XML in request body, get copy of request body.
+		// Bound verification as well as parsing before bucket authorization.
+		setVerifiedBodyLimit(r, maxLocationConstraintSize)
 		payload, err := io.ReadAll(io.LimitReader(r.Body, maxLocationConstraintSize))
 		if err != nil {
+			if _, ok := err.(hash.SizeTooLarge); ok {
+				return ErrEntityTooLarge
+			}
 			authZLogIf(ctx, err, logger.ErrorKind)
 			return ErrMalformedXML
 		}
@@ -421,7 +453,19 @@ func authorizeBucketRequest(ctx context.Context, r *http.Request, action policy.
 	if reqInfo == nil {
 		return ErrAccessDenied
 	}
-	return authorizeTargetWithTags(ctx, r, action, reqInfo.BucketName, "", reqInfo.VersionID, "", nil)
+	if action != policy.ListBucketAction {
+		return authorizeTargetWithTags(ctx, r, action, reqInfo.BucketName, "", reqInfo.VersionID, "", nil)
+	}
+
+	// An object request has no listing scope. Omit the list parameters
+	// from this permission check while leaving actual listings unchanged.
+	return authorizeTarget(reqInfo, action, reqInfo.BucketName, "", func(region string, cred auth.Credentials) map[string][]string {
+		values := getConditionValues(r, region, cred)
+		delete(values, condition.S3Prefix.Name())
+		delete(values, condition.S3Delimiter.Name())
+		delete(values, condition.S3MaxKeys.Name())
+		return values
+	})
 }
 
 func deleteObjectAction(versionID string) policy.Action {
@@ -435,6 +479,8 @@ func actionUsesObjectVersion(action policy.Action) bool {
 	switch action {
 	case policy.DeleteObjectAction, policy.DeleteObjectVersionAction,
 		policy.ReplicateDeleteAction, policy.BypassGovernanceRetentionAction,
+		policy.GetObjectRetentionAction, policy.GetObjectLegalHoldAction,
+		policy.PutObjectRetentionAction, policy.PutObjectLegalHoldAction,
 		policy.GetObjectAction, policy.GetObjectVersionAction,
 		policy.GetObjectAttributesAction, policy.GetObjectVersionAttributesAction,
 		policy.GetObjectTaggingAction, policy.GetObjectVersionTaggingAction,
@@ -446,14 +492,42 @@ func actionUsesObjectVersion(action policy.Action) bool {
 	}
 }
 
-func buildAuthConditionValues(r *http.Request, action policy.Action, versionID, locationConstraint string, credentials auth.Credentials, existingTags string, requestTags *string) map[string][]string {
-	values := getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
-	if actionUsesObjectVersion(action) {
-		if versionID == "" {
-			delete(values, "versionid")
-		} else {
-			values["versionid"] = []string{versionID}
+type objectConditionsKey struct{}
+
+type objectConditions struct {
+	request             *http.Request
+	accessKey, location string
+	conditions          requestConditions
+}
+
+// withObjectConditions scopes reuse to a serial loop over one authenticated
+// request. Only pass this context to the policy checks in that loop.
+func withObjectConditions(ctx context.Context, r *http.Request) context.Context {
+	return context.WithValue(ctx, objectConditionsKey{}, &objectConditions{request: r})
+}
+
+func buildAuthConditionValues(ctx context.Context, r *http.Request, action policy.Action, versionID, locationConstraint string, credentials auth.Credentials, existingTags string, requestTags *string) map[string][]string {
+	if !actionUsesObjectVersion(action) {
+		return getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
+	}
+
+	var values map[string][]string
+	batch, _ := ctx.Value(objectConditionsKey{}).(*objectConditions)
+	if batch != nil && batch.request == r && requestTags == nil {
+		if batch.conditions.values == nil || batch.accessKey != credentials.AccessKey || batch.location != locationConstraint {
+			batch.conditions = newRequestConditions(r, locationConstraint, credentials, nil, nil)
+			batch.accessKey, batch.location = credentials.AccessKey, locationConstraint
 		}
+		values = batch.conditions.forEvaluation(existingTags)
+	} else {
+		values = getConditionValuesWithTags(r, locationConstraint, credentials, existingTags, requestTags)
+	}
+
+	// Each object supplies its own version, including its absence.
+	if versionID == "" {
+		delete(values, "versionid")
+	} else {
+		values["versionid"] = []string{versionIDForPolicy(versionID)}
 	}
 	return values
 }
@@ -476,45 +550,39 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 		return ErrAccessDenied
 	}
 
-	cred := reqInfo.Cred
-	owner := reqInfo.Owner
-	region := reqInfo.Region
 	conditionValuesForAuth := func(locationConstraint string, credentials auth.Credentials) map[string][]string {
-		return buildAuthConditionValues(r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
+		return buildAuthConditionValues(ctx, r, action, versionID, locationConstraint, credentials, existingTags, requestTags)
+	}
+	code := authorizeTarget(reqInfo, action, bucket, object, conditionValuesForAuth)
+	if code == ErrNone || action != policy.ListBucketVersionsAction {
+		return code
 	}
 
+	// Keep the legacy ListBucket grant for version listings unless a local
+	// policy explicitly denies ListBucketVersions on this target. Plugins
+	// return only a boolean, so keep their two ordinary checks.
+	if reqInfo.Cred.AccessKey == "" || newGlobalAuthZPluginFn() == nil {
+		if isTargetActionExplicitlyDenied(ctx, r, action, bucket, object, versionID, existingTags, requestTags) {
+			return ErrAccessDenied
+		}
+	}
+	return authorizeTarget(reqInfo, policy.ListBucketAction, bucket, object, conditionValuesForAuth)
+}
+
+func authorizeTarget(reqInfo *logger.ReqInfo, action policy.Action, bucket, object string, conditions func(string, auth.Credentials) map[string][]string) APIErrorCode {
+	cred := reqInfo.Cred
 	if action != policy.ListAllMyBucketsAction && cred.AccessKey == "" {
-		// Anonymous checks are not meant for ListAllBuckets action
 		if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
 			Action:          action,
 			BucketName:      bucket,
-			ConditionValues: conditionValuesForAuth(region, auth.AnonymousCredentials),
+			ConditionValues: conditions(reqInfo.Region, auth.AnonymousCredentials),
 			IsOwner:         false,
 			ObjectName:      object,
 		}) {
-			// Request is allowed return the appropriate access key.
 			return ErrNone
 		}
-
-		if action == policy.ListBucketVersionsAction {
-			// In AWS S3 s3:ListBucket permission is same as s3:ListBucketVersions permission
-			// verify as a fallback.
-			if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
-				AccountName:     cred.AccessKey,
-				Groups:          cred.Groups,
-				Action:          policy.ListBucketAction,
-				BucketName:      bucket,
-				ConditionValues: conditionValuesForAuth(region, auth.AnonymousCredentials),
-				IsOwner:         false,
-				ObjectName:      object,
-			}) {
-				// Request is allowed return the appropriate access key.
-				return ErrNone
-			}
-		}
-
 		return ErrAccessDenied
 	}
 	if globalIAMSys.IsAllowed(policy.Args{
@@ -522,33 +590,13 @@ func authorizeTargetWithTags(ctx context.Context, r *http.Request, action policy
 		Groups:          cred.Groups,
 		Action:          action,
 		BucketName:      bucket,
-		ConditionValues: conditionValuesForAuth("", cred),
+		ConditionValues: conditions("", cred),
 		ObjectName:      object,
-		IsOwner:         owner,
+		IsOwner:         reqInfo.Owner,
 		Claims:          cred.Claims,
 	}) {
-		// Request is allowed return the appropriate access key.
 		return ErrNone
 	}
-
-	if action == policy.ListBucketVersionsAction {
-		// In AWS S3 s3:ListBucket permission is same as s3:ListBucketVersions permission
-		// verify as a fallback.
-		if globalIAMSys.IsAllowed(policy.Args{
-			AccountName:     cred.AccessKey,
-			Groups:          cred.Groups,
-			Action:          policy.ListBucketAction,
-			BucketName:      bucket,
-			ConditionValues: conditionValuesForAuth("", cred),
-			ObjectName:      object,
-			IsOwner:         owner,
-			Claims:          cred.Claims,
-		}) {
-			// Request is allowed return the appropriate access key.
-			return ErrNone
-		}
-	}
-
 	return ErrAccessDenied
 }
 
@@ -568,8 +616,7 @@ func authorizeReplicationDelete(ctx context.Context, r *http.Request) APIErrorCo
 		return ErrNone
 	}
 	cred := reqInfo.Cred
-	values := getConditionValuesWithTags(r, "", cred, "", nil)
-	values["versionid"] = []string{reqInfo.VersionID}
+	values := buildAuthConditionValues(ctx, r, policy.DeleteObjectVersionAction, reqInfo.VersionID, "", cred, "", nil)
 	if !globalIAMSys.IsAllowed(policy.Args{
 		AccountName:     cred.AccessKey,
 		Groups:          cred.Groups,
@@ -635,29 +682,106 @@ func isReqAuthenticated(ctx context.Context, r *http.Request, region string, sty
 		return errCode
 	}
 
+	return prepareRequestBody(ctx, r, !skipContentSha256Cksum(r))
+}
+
+// prepareRequestBody defers reading until the handler needs the body. Requests
+// checked for several actions share one verifier and one read position.
+func prepareRequestBody(ctx context.Context, r *http.Request, checkSHA256 bool) APIErrorCode {
+	if _, ok := r.Body.(*verifiedRequestBody); ok {
+		return ErrNone
+	}
+
 	clientETag, err := etag.FromContentMD5(r.Header)
 	if err != nil {
 		return ErrInvalidDigest
 	}
 
-	// Honor the selected header/query checksum, including the header fallback
-	// for a presigned request. STS separately hashes its body for its signature.
-	var contentSHA256 []byte
-	if !skipContentSha256Cksum(r) {
-		contentSHA256, err = hex.DecodeString(getContentSha256Cksum(r, serviceS3))
-		if err != nil || len(contentSHA256) == 0 {
+	// Use the same header/query selection as signature verification.
+	// STS separately hashes its body for its signature.
+	var contentSHA256 string
+	if checkSHA256 {
+		contentSHA256 = getContentSha256Cksum(r, serviceS3)
+		if contentSHA256 == "" {
 			return ErrContentSHA256Mismatch
 		}
 	}
+	if len(clientETag) == 0 && contentSHA256 == "" {
+		return ErrNone
+	}
 
-	// Verify 'Content-Md5' and/or 'X-Amz-Content-Sha256' if present.
-	// The verification happens implicit during reading.
-	reader, err := hash.NewReader(ctx, r.Body, -1, clientETag.String(), hex.EncodeToString(contentSHA256), -1)
+	// Keep the signed digests independent of any checksum reader already
+	// on the body. Expose only Read so hash.NewReader builds fresh hashers.
+	src := struct{ io.Reader }{r.Body}
+	reader, err := hash.NewReader(ctx, src, -1, clientETag.String(), contentSHA256, -1)
 	if err != nil {
 		return toAPIErrorCode(ctx, err)
 	}
-	r.Body = reader
+	r.Body = &verifiedRequestBody{Closer: r.Body, src: reader, size: r.ContentLength, limit: maxVerifiedBodySize}
 	return ErrNone
+}
+
+// Document decoders can stop after one value or at a byte limit. Read the
+// hashing stream through EOF before returning any bytes to such callers.
+type verifiedRequestBody struct {
+	io.Closer
+	src   io.Reader
+	size  int64
+	limit int64
+	data  bytes.Reader
+	err   error
+}
+
+// setVerifiedBodyLimit applies an operation's own document limit before
+// the first read. A limit on the decoder alone cannot bound verification.
+func setVerifiedBodyLimit(r *http.Request, limit int64) {
+	if body, ok := r.Body.(*verifiedRequestBody); ok && body.src != nil {
+		body.limit = min(body.limit, limit)
+	}
+}
+
+func (b *verifiedRequestBody) readAll() ([]byte, error) {
+	if b.size > b.limit {
+		return nil, hash.SizeTooLarge{Want: b.limit, Got: b.size}
+	}
+	data, err := io.ReadAll(io.LimitReader(b.src, b.limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > b.limit {
+		return nil, hash.SizeTooLarge{Want: b.limit, Got: int64(len(data))}
+	}
+	return data, nil
+}
+
+func (b *verifiedRequestBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, b.err
+	}
+	if b.src != nil {
+		data, err := b.readAll()
+		b.src = nil
+		b.err = err
+		b.data.Reset(data)
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	n, err := b.data.Read(p)
+	if b.data.Len() == 0 {
+		b.data.Reset(nil)
+	}
+	return n, err
+}
+
+// requestBodyStream is only for callers that discard the stream or read it
+// through EOF and check the error before using any data. Keep the hash reader
+// in the stream without buffering large archives a second time.
+func requestBodyStream(r *http.Request) io.Reader {
+	if body, ok := r.Body.(*verifiedRequestBody); ok && body.src != nil {
+		return body.src
+	}
+	return r.Body
 }
 
 // List of all support S3 auth types.
@@ -802,13 +926,33 @@ func isPutActionAllowedWithCred(bucketName, objectName string, r *http.Request, 
 		return ErrNone
 	}
 
+	conditionCred := cred
+	if cred.AccessKey == "" {
+		conditionCred = auth.AnonymousCredentials
+	}
+	// Object Lock headers apply to the destination, even when the copy
+	// source names a version. A replica write may name its own version.
+	versionID := strings.TrimSpace(r.Form.Get(xhttp.VersionID))
+	conditions := buildAuthConditionValues(r.Context(), r, action, versionID, "", conditionCred, "", requestTags)
+	if action == policy.PutObjectRetentionAction {
+		// An invalid or missing pair yields a zero date. checkPutObjectLockAllowed
+		// rejects invalid headers or treats an empty replica update as a removal.
+		_, until, _ := objectlock.ParseObjectLockRetentionFields(r.Header)
+		if err := setRemainingRetentionDays(conditions, until.Time); err != nil {
+			return ErrAccessDenied
+		}
+	}
+	return isPutActionAllowedWithConditions(bucketName, objectName, action, conditions, cred, owner)
+}
+
+func isPutActionAllowedWithConditions(bucketName, objectName string, action policy.Action, conditions map[string][]string, cred auth.Credentials, owner bool) APIErrorCode {
 	if cred.AccessKey == "" {
 		if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
 			AccountName:     cred.AccessKey,
 			Groups:          cred.Groups,
 			Action:          action,
 			BucketName:      bucketName,
-			ConditionValues: getConditionValuesWithTags(r, "", auth.AnonymousCredentials, "", requestTags),
+			ConditionValues: conditions,
 			IsOwner:         false,
 			ObjectName:      objectName,
 		}) {
@@ -822,7 +966,7 @@ func isPutActionAllowedWithCred(bucketName, objectName string, r *http.Request, 
 		Groups:          cred.Groups,
 		Action:          action,
 		BucketName:      bucketName,
-		ConditionValues: getConditionValuesWithTags(r, "", cred, "", requestTags),
+		ConditionValues: conditions,
 		ObjectName:      objectName,
 		IsOwner:         owner,
 		Claims:          cred.Claims,

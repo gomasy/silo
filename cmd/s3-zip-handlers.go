@@ -45,6 +45,10 @@ const (
 	archiveTypeMetadataKey = ReservedMetadataPrefixLower + "archive-type" // "x-minio-internal-archive-type"
 	archiveInfoMetadataKey = ReservedMetadataPrefixLower + "archive-info" // "x-minio-internal-archive-info"
 
+	// The optional index lives in version metadata, which is read even for
+	// requests that do not access the archive. Rebuild larger indexes on demand.
+	maxArchiveInfoSize = 1 << 20
+
 	// Peek into a zip archive
 	xMinIOExtract = "x-minio-extract"
 )
@@ -59,6 +63,19 @@ func splitZipExtensionPath(input string) (zipPath, object string, err error) {
 		return "", "", errors.New("unable to parse zip path")
 	}
 	return input[:idx+len(archivePattern)-1], input[idx+len(archivePattern):], nil
+}
+
+// archiveReadHeaders passes only the customer key headers needed by the
+// archive reader, both for rebuilding the index and for reading an entry.
+func archiveReadHeaders(h http.Header) http.Header {
+	if !crypto.SSEC.IsRequested(h) {
+		return nil
+	}
+	return http.Header{
+		xhttp.AmzServerSideEncryptionCustomerAlgorithm: h[xhttp.AmzServerSideEncryptionCustomerAlgorithm],
+		xhttp.AmzServerSideEncryptionCustomerKey:       h[xhttp.AmzServerSideEncryptionCustomerKey],
+		xhttp.AmzServerSideEncryptionCustomerKeyMD5:    h[xhttp.AmzServerSideEncryptionCustomerKeyMD5],
+	}
 }
 
 // getObjectInArchiveFileHandler - GET Object in the archive file
@@ -124,9 +141,10 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 		return
 	}
 
-	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
+	headers := archiveReadHeaders(r.Header)
+	zipInfo := zipObjInfo.ArchiveInfo(headers)
 	if len(zipInfo) == 0 {
-		zipInfo, _, err = readObjectZIPInfo(ctx, objectAPI, bucket, zipPath, opts)
+		zipInfo, _, err = readObjectZIPInfo(ctx, objectAPI, bucket, zipPath, headers, opts)
 	}
 	if isErrPreconditionFailed(err) {
 		return
@@ -161,7 +179,7 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 		// Reading 64K extra. This should more than cover name and any "extra" details.
 		end := min(file.Offset+int64(file.CompressedSize64)+64<<10, zipObjInfo.Size)
 		rs := &HTTPRangeSpec{Start: file.Offset, End: end}
-		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, nil, opts)
+		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, zipPath, rs, headers, opts)
 		if isErrPreconditionFailed(err) {
 			return
 		}
@@ -189,7 +207,7 @@ func (api objectAPIHandlers) getObjectInArchiveFileHandler(ctx context.Context, 
 	// s3zip does not allow ranges
 	w.Header().Del(xhttp.AcceptRanges)
 
-	setHeadGetRespHeaders(w, r.Form)
+	setHeadGetRespHeaders(ctx, w, r.Form)
 
 	httpWriter := xioutil.WriteOnClose(w)
 
@@ -241,9 +259,10 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 		denied = authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, "", oi.UserTags) != ErrNone
 		return denied
 	}
-	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
+	headers := archiveReadHeaders(r.Header)
+	zipInfo := zipObjInfo.ArchiveInfo(headers)
 	if len(zipInfo) == 0 {
-		zipInfo, _, err = readObjectZIPInfo(ctx, objectAPI, bucket, zipPath, opts)
+		zipInfo, _, err = readObjectZIPInfo(ctx, objectAPI, bucket, zipPath, headers, opts)
 	}
 	if denied {
 		return ListObjectsV2Info{}, PrefixAccessDenied{Bucket: bucket, Object: zipPath}
@@ -271,7 +290,8 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 	// Always set this
 	listObjectsInfo.ContinuationToken = token
 
-	// Open and iterate through the files in the archive.
+	// Apply the same page limit as the object layer to files and common prefixes.
+	maxKeys = clampListLimit(maxKeys)
 	for _, file := range files {
 		objName := zipObjInfo.Name + archiveSeparator + file.Name
 		if objName <= startAfter || objName <= token {
@@ -314,12 +334,12 @@ func listObjectsV2InArchive(ctx context.Context, objectAPI ObjectLayer, bucket, 
 }
 
 // getFilesFromZIPObject reads a partial stream of a zip file to build the zipindex.Files index
-func getFilesListFromZIPObject(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) (zipindex.Files, ObjectInfo, error) {
+func getFilesListFromZIPObject(ctx context.Context, objectAPI ObjectLayer, bucket, object string, headers http.Header, opts ObjectOptions) (zipindex.Files, ObjectInfo, error) {
 	size := 1 << 20
 	var objSize int64
 	for {
 		rs := &HTTPRangeSpec{IsSuffixLength: true, Start: int64(-size)}
-		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, object, rs, nil, opts)
+		gr, err := objectAPI.GetObjectNInfo(ctx, bucket, object, rs, headers, opts)
 		if err != nil {
 			return nil, ObjectInfo{}, err
 		}
@@ -416,9 +436,10 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 		return
 	}
 
-	zipInfo := zipObjInfo.ArchiveInfo(r.Header)
+	headers := archiveReadHeaders(r.Header)
+	zipInfo := zipObjInfo.ArchiveInfo(headers)
 	if len(zipInfo) == 0 {
-		zipInfo, _, err = readObjectZIPInfo(ctx, objectAPI, bucket, zipPath, opts)
+		zipInfo, _, err = readObjectZIPInfo(ctx, objectAPI, bucket, zipPath, headers, opts)
 	}
 	if isErrPreconditionFailed(err) {
 		return
@@ -456,7 +477,7 @@ func (api objectAPIHandlers) headObjectInArchiveFileHandler(ctx context.Context,
 	w.Header().Del(xhttp.AcceptRanges)
 
 	// Set any additional requested response headers.
-	setHeadGetRespHeaders(w, r.Form)
+	setHeadGetRespHeaders(ctx, w, r.Form)
 
 	// Successful response.
 	w.WriteHeader(http.StatusOK)
@@ -477,8 +498,8 @@ func archiveReadError(ctx context.Context, r *http.Request, bucket, object, vers
 
 // readObjectZIPInfo builds an index without modifying the object. A GET, HEAD
 // or archive listing must remain read-only even when no index was stored.
-func readObjectZIPInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, ObjectInfo, error) {
-	files, srcInfo, err := getFilesListFromZIPObject(ctx, objectAPI, bucket, object, opts)
+func readObjectZIPInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, headers http.Header, opts ObjectOptions) ([]byte, ObjectInfo, error) {
+	files, srcInfo, err := getFilesListFromZIPObject(ctx, objectAPI, bucket, object, headers, opts)
 	if err != nil {
 		return nil, srcInfo, err
 	}
@@ -487,25 +508,47 @@ func readObjectZIPInfo(ctx context.Context, objectAPI ObjectLayer, bucket, objec
 	return zipInfo, srcInfo, err
 }
 
-// updateObjectMetadataWithZipInfo persists an index only for upload operations
-// that explicitly request extraction. The returned index is decrypted.
+// dropOversizedArchiveIndex omits both fields when copying an index stored
+// by an older release. The archive remains readable without the index.
+func dropOversizedArchiveIndex(metadata map[string]string) {
+	if len(metadata[archiveInfoMetadataKey]) > maxArchiveInfoSize {
+		delete(metadata, archiveInfoMetadataKey)
+		delete(metadata, archiveTypeMetadataKey)
+	}
+}
+
+// cacheUploadedZIPIndex runs after the upload has committed. Reads can rebuild
+// the index, so a cache failure must leave the response and upload events intact.
+func cacheUploadedZIPIndex(ctx context.Context, objectAPI ObjectLayer, h http.Header, info *ObjectInfo) {
+	if h.Get(xMinIOExtract) != "true" || !HasSuffix(info.Name, archiveExt) {
+		return
+	}
+	opts := ObjectOptions{VersionID: info.VersionID, MTime: info.ModTime}
+	_, err := updateObjectMetadataWithZipInfo(ctx, objectAPI, info.Bucket, info.Name, opts)
+	s3LogIf(ctx, err)
+}
+
+// updateObjectMetadataWithZipInfo caches a bounded index on explicit upload
+// extraction. It returns the plaintext index even when it is too large to cache.
 func updateObjectMetadataWithZipInfo(ctx context.Context, objectAPI ObjectLayer, bucket, object string, opts ObjectOptions) ([]byte, error) {
-	zipInfo, srcInfo, err := readObjectZIPInfo(ctx, objectAPI, bucket, object, opts)
+	zipInfo, srcInfo, err := readObjectZIPInfo(ctx, objectAPI, bucket, object, nil, opts)
 	if err != nil {
 		return nil, err
 	}
-	at := archiveType
-	zipInfoStr := string(zipInfo)
+	at, stored := archiveType, zipInfo
 	if opts.EncryptFn != nil {
 		at = archiveTypeEnc
-		zipInfoStr = string(opts.EncryptFn(archiveTypeEnc, zipInfo))
+		stored = opts.EncryptFn(at, zipInfo)
+	}
+	if len(stored) > maxArchiveInfoSize {
+		return zipInfo, nil
 	}
 	popts := ObjectOptions{
 		MTime:     srcInfo.ModTime,
 		VersionID: srcInfo.VersionID,
 		EvalMetadataFn: func(oi *ObjectInfo, gerr error) (dsc ReplicateDecision, err error) {
 			oi.UserDefined[archiveTypeMetadataKey] = at
-			oi.UserDefined[archiveInfoMetadataKey] = zipInfoStr
+			oi.UserDefined[archiveInfoMetadataKey] = string(stored)
 			return dsc, nil
 		},
 	}

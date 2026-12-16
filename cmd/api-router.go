@@ -19,8 +19,8 @@ package cmd
 
 import (
 	"errors"
-	"net"
 	"net/http"
+	"strings"
 
 	consoleapi "github.com/minio/console/api"
 	xhttp "github.com/minio/minio/internal/http"
@@ -78,6 +78,17 @@ func getHost(r *http.Request) string {
 		return r.URL.Host
 	}
 	return r.Host
+}
+
+// virtualHostBucket follows mux's Host matcher for a domain without a port.
+// Keep the reserved service name on path-style routes in every deployment.
+func virtualHostBucket(host, domain string) (string, bool) {
+	host, _, _ = strings.Cut(host, ":")
+	bucket, ok := strings.CutSuffix(host, "."+domain)
+	if !ok || bucket == "" || bucket == minioReservedBucket {
+		return "", false
+	}
+	return bucket, true
 }
 
 func notImplementedHandler(w http.ResponseWriter, r *http.Request) {
@@ -169,7 +180,7 @@ type s3HFlag uint8
 
 const (
 	// when provided, disables Gzip compression.
-	noGZS3HFlag = 1 << iota
+	noGZS3HFlag s3HFlag = 1 << iota
 
 	// when provided, enables only tracing of headers. Otherwise, both headers
 	// and body are traced.
@@ -233,7 +244,7 @@ func s3APIMiddleware(f http.HandlerFunc, flags ...s3HFlag) http.HandlerFunc {
 		// Skip wrapping with throttling middleware if specified.
 		throttledHandler := gzippedHandler
 		if !handlerFlags.has(noThrottleS3HFlag) {
-			throttledHandler = maxClients(throttledHandler)
+			throttledHandler = globalAPIConfig.maxClients(throttledHandler)
 		}
 
 		// Collect API stats using the API name got from reflection in
@@ -259,28 +270,10 @@ func registerAPIRouter(router *mux.Router) {
 
 	var routers []*mux.Router
 	for _, domainName := range globalDomainNames {
-		if IsKubernetes() {
-			routers = append(routers, apiRouter.MatcherFunc(func(r *http.Request, match *mux.RouteMatch) bool {
-				host, _, err := net.SplitHostPort(getHost(r))
-				if err != nil {
-					host = r.Host
-				}
-				// Make sure to skip matching minio.<domain>` this is
-				// specifically meant for operator/k8s deployment
-				// The reason we need to skip this is for a special
-				// usecase where we need to make sure that
-				// minio.<namespace>.svc.<cluster_domain> is ignored
-				// by the bucketDNS style to ensure that path style
-				// is available and honored at this domain.
-				//
-				// All other `<bucket>.<namespace>.svc.<cluster_domain>`
-				// makes sure that buckets are routed through this matcher
-				// to match for `<bucket>`
-				return host != minioReservedBucket+"."+domainName
-			}).Host("{bucket:.+}."+domainName).Subrouter())
-		} else {
-			routers = append(routers, apiRouter.Host("{bucket:.+}."+domainName).Subrouter())
-		}
+		routers = append(routers, apiRouter.MatcherFunc(func(r *http.Request, _ *mux.RouteMatch) bool {
+			_, ok := virtualHostBucket(getHost(r), domainName)
+			return ok
+		}).Host("{bucket:.+}."+domainName).Subrouter())
 	}
 	routers = append(routers, apiRouter.PathPrefix("/{bucket}").Subrouter())
 
@@ -503,19 +496,19 @@ func registerAPIRouter(router *mux.Router) {
 			Queries("uploads", "")
 		// ListObjectsV2M
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV2MHandler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectsV2MHandler)).Name("ListObjectsV2").
 			Queries("list-type", "2", "metadata", "true")
 		// ListObjectsV2
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV2Handler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectsV2Handler)).Name("ListObjectsV2").
 			Queries("list-type", "2")
 		// ListObjectVersions
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsMHandler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsMHandler)).Name("ListObjectVersions").
 			Queries("versions", "", "metadata", "true")
 		// ListObjectVersions
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsHandler)).
+			HandlerFunc(s3APIMiddleware(api.ListObjectVersionsHandler)).Name("ListObjectVersions").
 			Queries("versions", "")
 		// GetBucketPolicyStatus
 		router.Methods(http.MethodGet).
@@ -620,7 +613,7 @@ func registerAPIRouter(router *mux.Router) {
 
 		// S3 ListObjectsV1 (Legacy)
 		router.Methods(http.MethodGet).
-			HandlerFunc(s3APIMiddleware(api.ListObjectsV1Handler))
+			HandlerFunc(s3APIMiddleware(api.ListObjectsV1Handler)).Name("ListObjectsV1")
 	}
 
 	// Root operation

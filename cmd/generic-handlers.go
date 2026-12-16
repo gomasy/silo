@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path"
@@ -27,11 +28,13 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/grid"
+	"github.com/minio/mux"
 	xnet "github.com/pgsty/silo-pkg/v3/net"
 
 	"github.com/minio/minio/internal/amztime"
@@ -83,21 +86,44 @@ func containsReservedMetadata(header http.Header) bool {
 	return false
 }
 
+// metadataSize counts key and value bytes using the same limits for request
+// headers and for the metadata assembled from the fields of an upload.
+type metadataSize struct {
+	total, user int
+}
+
+func (s *metadataSize) add(key, value string) error {
+	n := len(key) + len(value)
+	s.total += n
+	for _, prefix := range userMetadataKeyPrefixes {
+		if stringsHasPrefixFold(key, prefix) {
+			s.user += n
+			break
+		}
+	}
+	if s.total > maxHeaderSize || s.user > maxUserDataSize {
+		return errMetadataTooLarge
+	}
+	return nil
+}
+
+func checkMetadataSize(metadata map[string]string) error {
+	var size metadataSize
+	for key, value := range metadata {
+		if err := size.add(key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // isHTTPHeaderSizeTooLarge returns true if the provided
 // header is larger than 8 KB or the user-defined metadata
 // is larger than 2 KB.
 func isHTTPHeaderSizeTooLarge(header http.Header) bool {
-	var size, usersize int
+	var size metadataSize
 	for key := range header {
-		length := len(key) + len(header.Get(key))
-		size += length
-		for _, prefix := range userMetadataKeyPrefixes {
-			if stringsHasPrefixFold(key, prefix) {
-				usersize += length
-				break
-			}
-		}
-		if usersize > maxUserDataSize || size > maxHeaderSize {
+		if size.add(key, header.Get(key)) != nil {
 			return true
 		}
 	}
@@ -132,8 +158,12 @@ func setRequestLimitMiddleware(h http.Handler) http.Handler {
 			globalHTTPStats.rejectedRequestsHeader.Add(1)
 			return
 		}
-		// Restricting read data to a given maximum length
-		r.Body = http.MaxBytesReader(w, r.Body, requestMaxBodySize)
+
+		// ParseForm treats a directly assigned MaxBytesReader as the form limit.
+		// Expose only Read and Close so URL-encoded forms keep net/http's 10 MiB
+		// limit while streamed uploads retain the larger object limit.
+		limited := http.MaxBytesReader(w, r.Body, requestMaxBodySize)
+		r.Body = struct{ io.ReadCloser }{limited}
 		h.ServeHTTP(w, r)
 	})
 }
@@ -182,7 +212,7 @@ var redirectPrefixes = map[string]struct{}{
 // serves only limited purpose on redirect-handler for
 // browser requests.
 func getRedirectLocation(r *http.Request) *xnet.URL {
-	resource, err := getResource(r.URL.Path, r.Host, globalDomainNames)
+	resource, err := getResource(r.URL.Path, getHost(r), globalDomainNames)
 	if err != nil {
 		return nil
 	}
@@ -359,6 +389,27 @@ func hasMultipleAuth(r *http.Request) bool {
 	return authTypeCount > 1
 }
 
+// listComparisonParam recognizes only parameters consumed as key comparisons
+// by the selected S3 route. Other handlers keep the path-component checks.
+func listComparisonParam(route *mux.Route, key string) bool {
+	if route == nil {
+		return false
+	}
+	switch route.GetName() {
+	case "ListObjectsV1":
+		return key == "prefix" || key == "marker"
+	case "ListObjectsV2":
+		return key == "prefix" || key == "start-after"
+	case "ListObjectVersions":
+		return key == "prefix" || key == "key-marker"
+	}
+	return false
+}
+
+func invalidListBound(s string) bool {
+	return len(s) > 32<<10 || !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0
+}
+
 // requestValidityHandler validates all the incoming paths for
 // any malicious requests.
 func setRequestValidityMiddleware(h http.Handler) http.Handler {
@@ -396,7 +447,11 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			if k == "delimiter" { // delimiters are allowed to have `.` or `..`
 				continue
 			}
-			if slices.ContainsFunc(vv, hasBadPathComponent) {
+			invalid := hasBadPathComponent
+			if listComparisonParam(mux.CurrentRoute(r), k) {
+				invalid = invalidListBound
+			}
+			if slices.ContainsFunc(vv, invalid) {
 				if ok {
 					tc.FuncName = "handler.ValidRequest"
 					tc.ResponseRecorder.LogErrBody = true
@@ -421,29 +476,32 @@ func setRequestValidityMiddleware(h http.Handler) http.Handler {
 			globalHTTPStats.rejectedRequestsInvalid.Add(1)
 			return
 		}
-		// For all other requests reject access to reserved buckets
-		bucketName, _ := request2BucketObjectName(r)
-		if isMinioReservedBucket(bucketName) || isMinioMetaBucket(bucketName) {
+		bucketName, objectName := request2BucketObjectName(r)
+		var invalidName APIErrorCode
+		switch {
+		case isMinioReservedBucket(bucketName) || isMinioMetaBucket(bucketName):
 			if !guessIsRPCReq(r) && !guessIsBrowserReq(r) && !guessIsHealthCheckReq(r) && !guessIsMetricsReq(r) && !isAdminReq(r) && !isKMSReq(r) {
-				if ok {
-					tc.FuncName = "handler.ValidRequest"
-					tc.ResponseRecorder.LogErrBody = true
-				}
-				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrAllAccessDisabled), r.URL)
-				return
+				invalidName = ErrAllAccessDisabled
 			}
-		} else {
-			// Validate bucket names if it is not empty
-			if bucketName != "" && s3utils.CheckValidBucketNameStrict(bucketName) != nil {
-				if ok {
-					tc.FuncName = "handler.ValidRequest"
-					tc.ResponseRecorder.LogErrBody = true
-				}
-				defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
-				writeErrorResponse(r.Context(), w, errorCodes.ToAPIErr(ErrInvalidBucketName), r.URL)
-				return
+		case bucketName != "" && s3utils.CheckValidBucketNameStrict(bucketName) != nil:
+			invalidName = ErrInvalidBucketName
+		case hasReservedDirSuffix(objectName):
+			invalidName = ErrInvalidObjectName
+		}
+		if invalidName != ErrNone {
+			headersOnly := r.Method == http.MethodHead && invalidName == ErrInvalidObjectName
+			if ok {
+				tc.FuncName = "handler.ValidRequest"
+				tc.ResponseRecorder.LogErrBody = !headersOnly
 			}
+			defer logger.AuditLog(r.Context(), w, r, mustGetClaimsFromToken(r))
+			apiErr := errorCodes.ToAPIErr(invalidName)
+			if headersOnly {
+				writeErrorResponseHeadersOnly(w, apiErr)
+			} else {
+				writeErrorResponse(r.Context(), w, apiErr, r.URL)
+			}
+			return
 		}
 		// Deny SSE-C requests if not made over TLS
 		if !globalIsTLS && (crypto.SSEC.IsRequested(r.Header) || crypto.SSECopy.IsRequested(r.Header)) {

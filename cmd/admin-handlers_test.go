@@ -34,6 +34,10 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/config"
+	"github.com/minio/minio/internal/event/target"
+	"github.com/minio/minio/internal/kms"
+	"github.com/minio/minio/internal/mcontext"
 	"github.com/minio/mux"
 )
 
@@ -80,7 +84,7 @@ func prepareAdminErasureTestBed(ctx context.Context) (*adminErasureTestBed, erro
 
 	initConfigSubsystem(ctx, objLayer)
 
-	globalIAMSys.Init(ctx, objLayer, globalEtcdClient, 2*time.Second)
+	stopIAM := startTestIAM(ctx, objLayer, globalEtcdClient)
 
 	// Setup admin mgmt REST API handlers.
 	adminRouter := mux.NewRouter()
@@ -90,7 +94,10 @@ func prepareAdminErasureTestBed(ctx context.Context) (*adminErasureTestBed, erro
 		erasureDirs: erasureDirs,
 		objLayer:    objLayer,
 		router:      adminRouter,
-		done:        cancel,
+		done: func() {
+			cancel()
+			stopIAM()
+		},
 	}, nil
 }
 
@@ -303,6 +310,110 @@ func TestAdminServerInfo(t *testing.T) {
 	}
 }
 
+func TestAdminRouteTraceModes(t *testing.T) {
+	bed, err := prepareAdminErasureTestBed(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bed.TearDown()
+
+	// Tracing is configured before authentication. Use unsigned requests to
+	// check the registered modes without starting any administrative work.
+	for _, tt := range []struct {
+		method, path string
+		wantBody     bool
+	}{
+		{http.MethodGet, "/inspect-data", false},
+		{http.MethodPost, "/inspect-data", false},
+		{http.MethodGet, "/metrics", false},
+		{http.MethodGet, "/profiling/download", false},
+		{http.MethodPost, "/profile", false},
+		{http.MethodGet, "/info", true},
+	} {
+		t.Run(tt.method+tt.path, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, adminPathPrefix+adminAPIVersionPrefix+tt.path, nil)
+			rec := httptest.NewRecorder()
+			handler := httpTracerMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				bed.router.ServeHTTP(w, r)
+				tc, ok := r.Context().Value(mcontext.ContextTraceKey).(*mcontext.TraceCtxt)
+				if !ok || tc.FuncName == "" || !tc.ResponseRecorder.LogErrBody {
+					t.Fatal("expected a traced handler with error logging enabled")
+				}
+				if tc.RequestRecorder.LogBody != tt.wantBody || tc.ResponseRecorder.LogAllBody != tt.wantBody {
+					t.Errorf("request and response body tracing = %t, %t, want both %t",
+						tc.RequestRecorder.LogBody, tc.ResponseRecorder.LogAllBody, tt.wantBody)
+				}
+			}))
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want %d", rec.Code, http.StatusForbidden)
+			}
+		})
+	}
+
+	// A successful stream still delivers the requested sample to the client.
+	query := url.Values{
+		"n":       {"1"},
+		"by-host": {"true"},
+		"types":   {fmt.Sprintf("%d", madmin.MetricsMem)},
+	}
+	req, err := buildAdminRequest(query, http.MethodGet, "/metrics", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := req.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	rec, trace := recordHTTPTrace(t, req, bed.router)
+	if rec.Code != http.StatusOK || trace.RespInfo.StatusCode != rec.Code {
+		t.Fatalf("metrics status = %d, traced status = %d", rec.Code, trace.RespInfo.StatusCode)
+	}
+	var sample madmin.RealtimeMetrics
+	if err := json.Unmarshal(rec.Body.Bytes(), &sample); err != nil {
+		t.Fatal(err)
+	}
+	if !sample.Final || len(sample.Hosts) != 1 || sample.ByHost[sample.Hosts[0]].Mem == nil {
+		t.Error("expected one final memory sample")
+	}
+	if string(trace.ReqInfo.Body) != "<BLOB>" || string(trace.RespInfo.Body) != "<BLOB>" {
+		t.Error("expected placeholders for both metrics bodies")
+	}
+}
+
+func TestServerInfoEnvironment(t *testing.T) {
+	const redacted = "*** EXISTS, REDACTED ***"
+	tests := []struct {
+		name, value, want string
+	}{
+		{config.EnvRootUser, "operator", redacted},
+		{"_" + config.EnvRootUser, "operator", redacted},
+		{config.EnvRootPasswordFile, "root.txt", redacted},
+		{config.EnvSecretKeyFile, "key.txt", redacted},
+		{config.EnvCertPassword, "example", redacted},
+		{config.EnvMinIOPrometheusAuthToken, "example", redacted},
+		{kms.EnvKMSAPIKey, "example", redacted},
+		{target.EnvPostgresConnectionString, "dbname=events", redacted},
+		{target.EnvPostgresConnectionString + "_west", "dbname=archive", redacted},
+		{"_" + target.EnvNATSNKeySeed + "_west", "seed.txt", redacted},
+		{config.EnvMinIOPrometheusURL, " https://reader@example.org/metrics ", redacted},
+		{config.EnvSiteName, "env://reader:example@example.org/site", redacted},
+		{config.EnvBrowserRedirectURL, "https://example.org/ui?mode=a=b", "https://example.org/ui?mode=a=b"},
+		{target.EnvPostgresTable + "_west", "events", "events"},
+		{"_" + config.EnvSiteRegion, "us-west-1", "us-west-1"},
+		{config.EnvMinIOPrometheusJobID, "", ""},
+	}
+	for _, tt := range tests {
+		t.Setenv(tt.name, tt.value)
+	}
+
+	vars := getLocalServerProperty(nil, nil, false).MinioEnvVars
+	for _, tt := range tests {
+		if got, ok := vars[tt.name]; !ok || got != tt.want {
+			t.Errorf("%s: got %q (present=%t), want %q", tt.name, got, ok, tt.want)
+		}
+	}
+}
+
 // TestToAdminAPIErrCode - test for toAdminAPIErrCode helper function.
 func TestToAdminAPIErrCode(t *testing.T) {
 	testCases := []struct {
@@ -391,6 +502,26 @@ func TestExtractHealInitParams(t *testing.T) {
 			} else if err == ErrNone && isErrCase {
 				t.Errorf("Got no error but expected one: %v %v", pIdx, vIdx)
 			}
+		}
+	}
+}
+
+func TestExtractHealInitParamsLocking(t *testing.T) {
+	want := madmin.HealOpts{Recursive: true, DryRun: true, ScanMode: madmin.HealDeepScan}
+	for _, noLock := range []bool{false, true} {
+		opts := want
+		opts.NoLock = noLock
+		body, err := json.Marshal(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got, code := extractHealInitParams(nil, nil, bytes.NewReader(body))
+		if code != ErrNone {
+			t.Fatalf("NoLock=%t: unexpected error %v", noLock, code)
+		}
+		if got.hs != want {
+			t.Errorf("NoLock=%t: got %+v, want %+v", noLock, got.hs, want)
 		}
 	}
 }

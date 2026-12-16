@@ -56,6 +56,7 @@ const (
 	peerRESTConcurrent      = "concurrent"
 	peerRESTDuration        = "duration"
 	peerRESTStorageClass    = "storage-class"
+	peerRESTRunID           = "run-id"
 	peerRESTEnableSha256    = "enableSha256"
 	peerRESTEnableMultipart = "enableMultipart"
 	peerRESTAccessKey       = "access-key"
@@ -78,6 +79,8 @@ const (
 	peerRESTListenPrefix = "prefix"
 	peerRESTListenSuffix = "suffix"
 	peerRESTListenEvents = "events"
+	peerRESTListenReady  = "listen-ready"
+	peerListenHeartbeat  = "{\"Records\":null}\n"
 	peerRESTLogMask      = "log-mask"
 )
 

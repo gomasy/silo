@@ -79,11 +79,25 @@ type ObjectOptions struct {
 	PartNumberMarker    int                 // used in GetObjectAttributes. Signals the part number after which results should be returned
 	PartNumber          int                 // only useful in case of GetObject/HeadObject
 	CheckPrecondFn      CheckPreconditionFn // only set during GetObject/HeadObject/CopyObjectPart preconditional valuation
-	EvalMetadataFn      EvalMetadataFn      // only set for retention settings, meant to be used only when updating metadata in-place.
+	EvalMetadataFn      EvalMetadataFn      // Evaluates metadata under the write lock. Tag writes use only the returned error.
 	DeleteReplication   ReplicationState    // Represents internal replication state needed for Delete replication
 	Transition          TransitionOptions
 	Expiration          ExpirationOptions
 	LifecycleAuditEvent lcAuditEvent
+	deleteUpdate        *deleteReplicationUpdate // Resolved once under the object write lock
+
+	// S3 completion checks the selected parts as one logical object.
+	// Internal moves of existing data do not consume bucket quota again.
+	checkMultipartQuota func(context.Context, string, int64) error
+	// Ordinary S3 completion cannot commit an upload staged as a replica.
+	rejectReplicaUpload bool
+	// Multi-pool PUT acquires the shared write lock after staging the body.
+	// The pools layer releases it after retiring any replaced replicas.
+	lockPutObject func(context.Context) (context.Context, error)
+
+	// PutObjectPart uses the pools' upload guard when called through the
+	// pools layer. Direct set callers use their own namespace.
+	newUploadIDLock func(bucket, object, uploadID string) RWLocker
 
 	WantChecksum     *hash.Checksum // x-amz-checksum-XXX checksum sent to PutObject/ CompleteMultipartUpload.
 	wantChecksumType string         // explicit x-amz-checksum-type value on CompleteMultipartUpload.
@@ -93,6 +107,7 @@ type ObjectOptions struct {
 	NoDecryption                        bool      // indicates if the stream must be decrypted.
 	PreserveETag                        string    // preserves this etag during a PUT call.
 	NoLock                              bool      // indicates to lower layers if the caller is expecting to hold locks.
+	putLookup                           bool      // PUT preflight before publishing to the selected pool
 	HasIfMatch                          bool      // indicates if the request has If-Match header
 	ProxyRequest                        bool      // only set for GET/HEAD in active-active replication scenario
 	ProxyHeaderSet                      bool      // only set for GET/HEAD in active-active replication scenario
@@ -125,6 +140,8 @@ type ObjectOptions struct {
 	replicaObjectInfo GetObjectInfoFn
 	// Verifies protected content in every pool before a replica commits.
 	replicaContentGuard replicaContentGuardFn
+	// Authorizes a replica retention change against the stored destination.
+	replicaGovernanceBypass func(versionID, existingTags string) bool
 	// Receives a set lookup's per-drive answers before quorum resolution.
 	metaEvidence *metaEvidence
 	// Selected under the object locks, before copy encryption/compression.
@@ -220,6 +237,7 @@ type TransitionOptions struct {
 
 // MakeBucketOptions represents bucket options for ObjectLayer bucket operations
 type MakeBucketOptions struct {
+	srScope           string // pinned locally, never encoded in the node RPC
 	LockEnabled       bool
 	VersioningEnabled bool
 	ForceCreate       bool      // Create buckets even if they are already created.
@@ -229,10 +247,10 @@ type MakeBucketOptions struct {
 
 // DeleteBucketOptions provides options for DeleteBucket calls.
 type DeleteBucketOptions struct {
-	NoLock     bool             // does not lock the delete bucket call if set to 'true'
-	NoRecreate bool             // do not recreate bucket on delete failures
-	Force      bool             // Force deletion
-	SRDeleteOp SRBucketDeleteOp // only when site replication is enabled
+	NoLock     bool            // does not lock the delete bucket call if set to 'true'
+	NoRecreate bool            // do not recreate bucket on delete failures
+	Force      bool            // Force deletion
+	srDelete   *srBucketDelete // conditional site replication deletion
 }
 
 // BucketOptions provides options for ListBuckets and GetBucketInfo call.

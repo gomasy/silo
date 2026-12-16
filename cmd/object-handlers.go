@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/xml"
@@ -27,7 +28,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"net/textproto"
 	"net/url"
 	"os"
@@ -45,7 +45,6 @@ import (
 	"github.com/minio/minio-go/v7/pkg/encrypt"
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/minio/internal/amztime"
-	"github.com/minio/minio/internal/auth"
 	sse "github.com/minio/minio/internal/bucket/encryption"
 	"github.com/minio/minio/internal/bucket/lifecycle"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
@@ -67,7 +66,7 @@ import (
 	"github.com/pgsty/silo-pkg/v3/policy"
 )
 
-// supportedHeadGetReqParams - supported request parameters for GET and HEAD presigned request.
+// supportedHeadGetReqParams maps signed GET and HEAD parameters to response headers.
 var supportedHeadGetReqParams = map[string]string{
 	"response-expires":             xhttp.Expires,
 	"response-content-type":        xhttp.ContentType,
@@ -88,12 +87,24 @@ const (
 
 	// minCompressibleSize is the minimum size at which we enable compression.
 	minCompressibleSize = 4096
+
+	// Allow room for XML escaping of a 256 KiB expression and serialization options.
+	maxSelectRequestSize = 2 << 20
 )
 
-// setHeadGetRespHeaders - set any requested parameters as response headers.
-func setHeadGetRespHeaders(w http.ResponseWriter, reqParams url.Values) {
+// setHeadGetRespHeaders applies response overrides only to authenticated reads.
+func setHeadGetRespHeaders(ctx context.Context, w http.ResponseWriter, reqParams url.Values) {
+	if len(reqParams) == 0 {
+		return
+	}
+	reqInfo := logger.GetReqInfo(ctx)
+	if reqInfo == nil || reqInfo.Cred.AccessKey == "" {
+		return
+	}
+
+	// Match the exact parameter names used by Signature V2 canonicalization.
 	for k, v := range reqParams {
-		if header, ok := supportedHeadGetReqParams[strings.ToLower(k)]; ok {
+		if header, ok := supportedHeadGetReqParams[k]; ok {
 			w.Header()[header] = []string{strings.Join(v, ",")}
 		}
 	}
@@ -160,12 +171,7 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 			// * if you don’t have the s3:ListBucket
 			//   permission, Amazon S3 will return an HTTP
 			//   status code 403 ("access denied") error.`
-			if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
-				Action:          policy.ListBucketAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", auth.AnonymousCredentials),
-				IsOwner:         false,
-			}) {
+			if authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
 				_, err = getObjectInfo(ctx, bucket, object, opts)
 				if toAPIError(ctx, err).Code == "NoSuchKey" {
 					s3Error = ErrNoSuchKey
@@ -185,6 +191,22 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 
 	if r.ContentLength <= 0 {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEmptyRequestBody), r.URL)
+		return
+	}
+	if r.ContentLength > maxSelectRequestSize {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
+		return
+	}
+
+	// Finish reading and verifying the document before locking the object.
+	// Read one extra byte so even a document at the limit must reach EOF.
+	document, err := io.ReadAll(io.LimitReader(requestBodyStream(r), maxSelectRequestSize+1))
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	if len(document) > maxSelectRequestSize {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrEntityTooLarge), r.URL)
 		return
 	}
 
@@ -207,12 +229,7 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 	if err != nil {
 		if s3Error := authorizeVersionedRequestWithUnreadTags(ctx, r, policy.GetObjectAction, opts.VersionID, err); s3Error != ErrNone {
 			if getRequestAuthType(r) == authTypeAnonymous && toAPIError(ctx, err).Code == "NoSuchKey" &&
-				globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
-					Action:          policy.ListBucketAction,
-					BucketName:      bucket,
-					ConditionValues: getConditionValues(r, "", auth.AnonymousCredentials),
-					IsOwner:         false,
-				}) {
+				authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
 				s3Error = ErrNoSuchKey
 			}
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
@@ -263,7 +280,7 @@ func (api objectAPIHandlers) SelectObjectContentHandler(w http.ResponseWriter, r
 		actualSize,
 	)
 	defer objectRSC.Close()
-	s3Select, err := s3select.NewS3Select(r.Body)
+	s3Select, err := s3select.NewS3Select(bytes.NewReader(document))
 	if err != nil {
 		if serr, ok := err.(s3select.SelectError); ok {
 			encodedErrorResponse := encodeResponse(APIErrorResponse{
@@ -366,12 +383,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 			// * if you don’t have the s3:ListBucket
 			//   permission, Amazon S3 will return an HTTP
 			//   status code 403 ("access denied") error.`
-			if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
-				Action:          policy.ListBucketAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", auth.AnonymousCredentials),
-				IsOwner:         false,
-			}) {
+			if authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
 				getObjectInfo := objectAPI.GetObjectInfo
 
 				_, err = getObjectInfo(ctx, bucket, object, opts)
@@ -384,7 +396,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 		return
 	}
 	var trustedRead bool
-	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object); trustedRead {
+	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object, objectAPI.GetObjectInfo); trustedRead {
 		opts, err = getOpts(ctx, r, bucket, object)
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -417,6 +429,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 
 	// Validate pre-conditions if any.
 	var storedTags *string // set once the object has been read far enough
+	precondOpts := opts
 	opts.CheckPrecondFn = func(oi ObjectInfo) bool {
 		storedTags = &oi.UserTags
 		if s3Error := authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, opts.VersionID, oi.UserTags); s3Error != ErrNone {
@@ -429,7 +442,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 			return true
 		}
 
-		return checkPreconditions(ctx, w, r, oi, opts)
+		return checkPreconditions(ctx, w, r, oi, precondOpts)
 	}
 
 	opts.FastGetObjInfo = true
@@ -446,13 +459,24 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 			proxytgts := getProxyTargets(ctx, bucket, object, opts)
 			if !proxytgts.Empty() && authorizeVersionedRequestWithPotentialTags(ctx, r, policy.GetObjectAction, opts.VersionID) == ErrNone {
 				globalReplicationStats.Load().incProxy(bucket, getObjectAPI, false)
-				// proxy to replication target if active-active replication is in place.
-				reader, proxy, perr = proxyGetToReplicationTarget(ctx, bucket, object, rs, r.Header, opts, proxytgts)
+				var tgt *TargetClient
+				var oi ObjectInfo
+				tgt, oi, proxy = proxyHeadToRepTarget(ctx, bucket, object, opts, proxytgts)
+				if proxy.Proxy && proxy.Err != nil {
+					// No reader will run CheckPrecondFn for a rejected part.
+					storedTags = &oi.UserTags
+				} else if proxy.Proxy {
+					// The peer validated the part and returned no local part list.
+					precondOpts.PartNumber = 0
+					reader, perr = proxyGetToReplicationTarget(ctx, tgt, oi, rs, r.Header, opts)
+				}
 				if perr != nil {
 					globalReplicationStats.Load().incProxy(bucket, getObjectAPI, true)
 					proxyGetErr := ErrorRespToObjectError(perr, bucket, object)
-					if !isErrBucketNotFound(proxyGetErr) && !isErrObjectNotFound(proxyGetErr) && !isErrVersionNotFound(proxyGetErr) &&
-						!isErrPreconditionFailed(proxyGetErr) && !isErrInvalidRange(proxyGetErr) {
+					if isErrInvalidRange(proxyGetErr) {
+						proxy.Err = perr
+					} else if !isErrBucketNotFound(proxyGetErr) && !isErrObjectNotFound(proxyGetErr) && !isErrVersionNotFound(proxyGetErr) &&
+						!isErrPreconditionFailed(proxyGetErr) {
 						replLogIf(ctx, fmt.Errorf("Proxying request (replication) failed for %s/%s(%s) - %w", bucket, object, opts.VersionID, perr))
 					}
 				}
@@ -468,7 +492,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 				return
 			}
 			// validate if the request indeed was authorized, if it wasn't we need to return "ErrAccessDenied"
-			// instead of any namespace related error. Use the stored tags if the callback read them.
+			// instead of any namespace related error. Use the stored tags when available.
 			var s3Error APIErrorCode
 			if storedTags != nil {
 				s3Error = authorizeVersionedRequestWithExistingTags(ctx, r, policy.GetObjectAction, opts.VersionID, *storedTags)
@@ -590,7 +614,7 @@ func (api objectAPIHandlers) getObjectHandler(ctx context.Context, objectAPI Obj
 		setPartsCountHeaders(w, objInfo)
 	}
 
-	setHeadGetRespHeaders(w, r.Form)
+	setHeadGetRespHeaders(ctx, w, r.Form)
 
 	var iw io.Writer = w
 
@@ -649,7 +673,7 @@ func (api objectAPIHandlers) getObjectAttributesHandler(ctx context.Context, obj
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	ctx, r, opts.ReplicationRequest = resolveReadReplicationTrust(ctx, r, bucket, object)
+	ctx, r, opts.ReplicationRequest = resolveReadReplicationTrust(ctx, r, bucket, object, objectAPI.GetObjectInfo)
 
 	objInfo, err := objectAPI.GetObjectInfo(ctx, bucket, object, opts)
 	// Both actions must be authorized with the stored tags. Authorizing first
@@ -897,12 +921,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 			// * if you don’t have the s3:ListBucket
 			//   permission, Amazon S3 will return an HTTP
 			//   status code 403 ("access denied") error.`
-			if globalPolicySys.IsAllowed(policy.BucketPolicyArgs{
-				Action:          policy.ListBucketAction,
-				BucketName:      bucket,
-				ConditionValues: getConditionValues(r, "", auth.AnonymousCredentials),
-				IsOwner:         false,
-			}) {
+			if authorizeBucketRequest(ctx, r, policy.ListBucketAction) == ErrNone {
 				getObjectInfo := objectAPI.GetObjectInfo
 
 				_, err = getObjectInfo(ctx, bucket, object, opts)
@@ -915,7 +934,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		return
 	}
 	var trustedRead bool
-	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object); trustedRead {
+	if ctx, r, trustedRead = resolveReadReplicationTrust(ctx, r, bucket, object, objectAPI.GetObjectInfo); trustedRead {
 		opts, err = getOpts(ctx, r, bucket, object)
 		if err != nil {
 			writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
@@ -951,6 +970,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 	opts.FastGetObjInfo = true
 
 	objInfo, err := getObjectInfo(ctx, bucket, object, opts)
+	precondOpts := opts
 	var proxy proxyResult
 	if err != nil && !objInfo.DeleteMarker && (isErrObjectNotFound(err) || isErrVersionNotFound(err) || isErrReadQuorum(err)) {
 		// proxy HEAD to replication target if active-active replication configured on bucket
@@ -958,9 +978,11 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		if !proxytgts.Empty() && authorizeVersionedRequestWithPotentialTags(ctx, r, policy.GetObjectAction, opts.VersionID) == ErrNone {
 			globalReplicationStats.Load().incProxy(bucket, headObjectAPI, false)
 			var oi ObjectInfo
-			oi, proxy = proxyHeadToReplicationTarget(ctx, bucket, object, rs, opts, proxytgts)
-			if proxy.Proxy && proxy.Err == nil {
+			_, oi, proxy = proxyHeadToRepTarget(ctx, bucket, object, opts, proxytgts)
+			if proxy.Proxy {
 				objInfo = oi
+				// The peer checks the part number and returns no local part list.
+				precondOpts.PartNumber = 0
 			}
 			if proxy.Err != nil {
 				globalReplicationStats.Load().incProxy(bucket, headObjectAPI, true)
@@ -968,9 +990,9 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 		}
 	}
 
-	// objInfo carries the stored tags unless reading the object failed.
+	// A successful proxy stat supplies tags even for a deferred part error.
 	var s3Error APIErrorCode
-	if (err != nil && !proxy.Proxy) || proxy.Err != nil {
+	if err != nil && !proxy.Proxy {
 		readErr := err
 		if proxy.Err != nil {
 			readErr = proxy.Err
@@ -1014,7 +1036,16 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 			}
 		}
 
-		writeErrorResponseHeadersOnly(w, toAPIError(ctx, err))
+		apiErr := toAPIError(ctx, err)
+		// Bucket federation routes HEAD to the destination but COPY to the
+		// source. An older source may drop the condition, so the destination
+		// cannot advertise safe COPY on its behalf. Clients can use a
+		// conditional PUT instead.
+		federated := globalDNSConfig != nil && globalBucketFederation
+		if apiErr.Code == "NoSuchKey" && opts.VersionID == "" && !federated {
+			w.Header().Set("X-Silo-Copy-If-None-Match", "*")
+		}
+		writeErrorResponseHeadersOnly(w, apiErr)
 		return
 	}
 
@@ -1059,7 +1090,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 	}
 
 	// Validate pre-conditions if any.
-	if checkPreconditions(ctx, w, r, objInfo, opts) {
+	if checkPreconditions(ctx, w, r, objInfo, precondOpts) {
 		return
 	}
 
@@ -1105,7 +1136,7 @@ func (api objectAPIHandlers) headObjectHandler(ctx context.Context, objectAPI Ob
 	}
 
 	// Set any additional requested response headers.
-	setHeadGetRespHeaders(w, r.Form)
+	setHeadGetRespHeaders(ctx, w, r.Form)
 
 	// Successful response.
 	if rs != nil || opts.PartNumber > 0 {
@@ -1178,6 +1209,21 @@ func (api objectAPIHandlers) HeadObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// Copy and archive uploads also use the storage class independently of the
+// ordinary metadata fields. Keep the historical query fallback, but apply
+// the header size limit to the effective value from either source.
+func getRequestStorageClass(r *http.Request) (string, error) {
+	if header := r.Header.Get(xhttp.AmzStorageClass); header != "" && !storageclass.IsValid(header) {
+		return "", errInvalidStorageClass
+	}
+	sc, _ := getRequestHeaderOrQueryValue(r, xhttp.AmzStorageClass)
+	var size metadataSize
+	if err := size.add(xhttp.AmzStorageClass, sc); err != nil {
+		return "", err
+	}
+	return sc, nil
+}
+
 // Extract metadata relevant for an CopyObject operation based on conditional
 // header values specified in X-Amz-Metadata-Directive.
 func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta map[string]string, allowReplication bool) (map[string]string, error) {
@@ -1195,6 +1241,7 @@ func getCpObjMetadataFromHeader(ctx context.Context, r *http.Request, userMeta m
 
 	// remove SSE Headers from source info
 	crypto.RemoveSSEHeaders(defaultMeta)
+	dropOversizedArchiveIndex(defaultMeta)
 
 	// Storage class is special, it can be replaced regardless of the
 	// metadata directive, if set should be preserved and replaced
@@ -1364,13 +1411,56 @@ func copyRewritesObjectData(metadataOnly bool, srcOpts, dstOpts ObjectOptions) b
 		// In-place update of the addressed version.
 		return false
 	case !dstOpts.Versioned && srcOpts.VersionID == "":
-		// In-place update of an unversioned object.
+		// In-place update of the current null version.
 		return false
 	case dstOpts.Versioned && srcOpts.VersionID != dstOpts.VersionID:
 		// A new version referencing the existing data.
 		return false
 	}
 	return true
+}
+
+// selfCopyNeedsQuota reports whether the result occupies a different version
+// of the same key. The usage scanner counts each version at its logical size,
+// even when versions share the underlying data.
+func selfCopyNeedsQuota(srcVersionID string, dstOpts ObjectOptions, rewritesData bool) bool {
+	if !dstOpts.Versioned && !rewritesData {
+		// An in-place metadata update doesn't add a version.
+		return false
+	}
+	return !selfCopyTargetsSameVersion(srcVersionID, dstOpts)
+}
+
+func selfCopyTargetsSameVersion(srcVersionID string, dstOpts ObjectOptions) bool {
+	if dstOpts.Versioned && dstOpts.VersionID == "" {
+		return false // The object layer assigns a new version ID.
+	}
+	return normalizeVersionID(srcVersionID) == normalizeVersionID(dstOpts.VersionID)
+}
+
+// preserveCopyTransformMetadata keeps the metadata needed to read reused
+// source bytes. REPLACE may omit these fields or supply replica metadata for
+// other bytes. Even an empty multipart marker is significant.
+func preserveCopyTransformMetadata(dst, src map[string]string) {
+	for _, key := range []string{
+		ReservedMetadataPrefix + "compression", ReservedMetadataPrefix + "actual-size",
+		crypto.MetaMultipart, crypto.MetaIV, crypto.MetaAlgorithm, crypto.MetaSealedKeySSEC,
+	} {
+		if value, ok := src[key]; ok {
+			dst[key] = value
+		} else {
+			delete(dst, key)
+		}
+	}
+}
+
+// authorizeUploadTags checks tags supplied with a new object or explicitly
+// replaced in place. Trusted replication carries tags under ReplicateObject.
+func authorizeUploadTags(ctx context.Context, r *http.Request, bucket, object, existingTags, requestTags string) APIErrorCode {
+	if (requestTags == "" && existingTags == "") || isTrustedReplication(ctx) {
+		return ErrNone
+	}
+	return authorizeTargetWithTags(ctx, r, policy.PutObjectTaggingAction, bucket, object, "", existingTags, &requestTags)
 }
 
 // CopyObjectHandler - Copy Object
@@ -1401,7 +1491,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	if isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+	cpSrcPath, vid := parseCopySource(r)
+	ctx, r = withCopySourceVersion(ctx, r, vid)
+
+	replaceTags := isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective))
+	if replaceTags {
 		if s3Error := checkRequestAuthType(ctx, r, policy.PutObjectAction, dstBucket, dstObject); s3Error != ErrNone {
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 			return
@@ -1420,19 +1514,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	// Read escaped copy source path to check for parameters.
-	cpSrcPath := r.Header.Get(xhttp.AmzCopySource)
-	var vid string
-	if u, err := url.Parse(cpSrcPath); err == nil {
-		vid = strings.TrimSpace(u.Query().Get(xhttp.VersionID))
-		// Note that url.Parse does the unescaping
-		cpSrcPath = u.Path
-	}
-
 	srcBucket, srcObject := path2BucketObject(cpSrcPath)
-	// If source object is empty or bucket is empty, reply back invalid copy source.
-	if srcObject == "" || srcBucket == "" {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidCopySource), r.URL)
+	if s3Error := checkCopySource(srcBucket, srcObject); s3Error != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
 
@@ -1470,14 +1554,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Validate the storage class header if present. Query values retain the
-	// existing compatibility path, including its historical validation behavior.
-	dstSc, _ := getRequestHeaderOrQueryValue(r, xhttp.AmzStorageClass)
-	if headerStorageClass := r.Header.Get(xhttp.AmzStorageClass); headerStorageClass != "" && !storageclass.IsValid(headerStorageClass) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+	dstSc, err := getRequestStorageClass(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
-	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, dstBucket, dstObject, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, dstBucket, dstObject, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -1493,6 +1575,11 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// fails the length check or, for SSE to SSE, has the remote encrypt the
 	// ciphertext a second time and store an unreadable object (#158).
 	remoteCallRequired := isRemoteCopyRequired(ctx, srcBucket, dstBucket, objectAPI)
+	if remoteCallRequired && r.Header.Get(mirrorReplayHeader) != "" {
+		// The federated copy path cannot preserve the signed destination grant.
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrNotImplemented), r.URL)
+		return
+	}
 
 	// Evaluate deferred source/destination authorization against the client's
 	// request headers before destination bucket encryption defaults mutate r.Header.
@@ -1533,6 +1620,19 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
+	}
+	// If-Match and If-None-Match apply to the destination, as for PutObject.
+	if r.Header.Get(xhttp.IfMatch) != "" {
+		dstOpts.HasIfMatch = true
+	}
+	if r.Header.Get(xhttp.IfMatch) != "" || r.Header.Get(xhttp.IfNoneMatch) != "" {
+		dstOpts.CheckPrecondFn = func(oi ObjectInfo) bool {
+			if _, err := DecryptObjectInfo(&oi, r); err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+				return true
+			}
+			return checkPreconditionsPUT(ctx, w, r, oi, ObjectOptions{})
+		}
 	}
 	cpSrcDstSame := isStringEqual(pathJoin(srcBucket, srcObject), pathJoin(dstBucket, dstObject))
 
@@ -1637,8 +1737,21 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
-	if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+	if !replaceTags {
 		copiedTags := srcInfo.UserTags
+		// Carrying tags to the destination requires the same source access
+		// as returning them on GET or HEAD.
+		if copiedTags != "" {
+			if s3Error := withScopedReqObject(ctx, srcBucket, srcObject, vid, func() APIErrorCode {
+				if canReturnObjectTagsHeader(ctx, authReq, vid, copiedTags) {
+					return ErrNone
+				}
+				return ErrAccessDenied
+			}); s3Error != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+				return
+			}
+		}
 		if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
 			return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &copiedTags)
 		}); s3Error != ErrNone {
@@ -1659,6 +1772,24 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Replication updates metadata by copying a version onto itself. A
+	// rewrite must retain that replica's encryption ahead of bucket defaults
+	// unless the sender explicitly chose another mode. Compression below
+	// also depends on the effective destination headers.
+	if replicaTrusted && cpSrcDstSame && selfCopyTargetsSameVersion(srcInfo.VersionID, dstOpts) && !crypto.Requested(authReq.Header) {
+		switch kind, _ := crypto.IsEncrypted(srcInfo.UserDefined); kind {
+		case crypto.S3:
+			r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionAES)
+			r.Header.Del(xhttp.AmzServerSideEncryptionKmsID)
+		case crypto.S3KMS:
+			r.Header.Set(xhttp.AmzServerSideEncryption, xhttp.AmzEncryptionKMS)
+			r.Header.Set(xhttp.AmzServerSideEncryptionKmsID, srcInfo.KMSKeyID())
+			if value, ok := srcInfo.UserDefined[crypto.MetaContext]; ok {
+				r.Header.Set(xhttp.AmzServerSideEncryptionKmsContext, value)
+			}
+		}
+	}
+
 	// We have to copy metadata only if source and destination are same.
 	// this changes for encryption which can be observed below.
 	if cpSrcDstSame {
@@ -1672,15 +1803,6 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	} // no changes in storage-class expected so its a metadataonly operation.
 
 	var reader io.Reader = gr
-	sourceCompressMetadata := make(map[string]string, 2)
-	for _, key := range []string{
-		ReservedMetadataPrefix + "compression",
-		ReservedMetadataPrefix + "actual-size",
-	} {
-		if value, ok := srcInfo.UserDefined[key]; ok {
-			sourceCompressMetadata[key] = value
-		}
-	}
 
 	// Set the actual size to the compressed/decrypted size if encrypted.
 	actualSize, err := srcInfo.GetActualSize()
@@ -1773,11 +1895,12 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	// Name the source version explicitly so a metadata-only copy into a
-	// versioned bucket adds a self-referential version instead of rewriting the
-	// object data. A null source version cannot be referenced this way.
+	// Pin the version we read for copy planning. Versioned self-copies can
+	// reference its data. After suspension or a prefix exclusion, a named
+	// version can still be current, but a self-copy writes the null version.
+	// Keep an implicit null source implicit for an in-place update.
 	copySrcOpts := srcOpts
-	if dstOpts.Versioned && copySrcOpts.VersionID == "" {
+	if copySrcOpts.VersionID == "" && (dstOpts.Versioned || cpSrcDstSame && srcInfo.VersionID != nullVersionID) {
 		copySrcOpts.VersionID = srcInfo.VersionID
 	}
 
@@ -1824,6 +1947,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 				encMetadata[k] = v
 			}
 		}
+
+		// This snapshot is merged back after the copy metadata is filtered.
+		dropOversizedArchiveIndex(encMetadata)
 
 		if err = rotateKey(lockCtx, oldKey, newKeyID, newKey, srcBucket, srcObject, encMetadata, kmsCtx); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -1995,7 +2121,8 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		localTagTimestamp = srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp]
 	}
 
-	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, srcInfo.UserDefined, allowReplicationMetadata)
+	sourceMetadata := srcInfo.UserDefined
+	srcInfo.UserDefined, err = getCpObjMetadataFromHeader(ctx, r, sourceMetadata, allowReplicationMetadata)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
@@ -2003,7 +2130,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	objTags := srcInfo.UserTags
 	// If x-amz-tagging-directive header is REPLACE, get passed tags.
-	if isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
+	if replaceTags {
 		objTags = r.Header.Get(xhttp.AmzObjectTagging)
 		if _, err := tags.ParseObjectTags(objTags); err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -2028,18 +2155,30 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			}
 		}
 	} else {
-		srcInfo.UserDefined[xhttp.AmzObjectTagging] = objTags
-		srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = monotonicMetadataTimestamp(UTCNow().Format(time.RFC3339Nano), localTagTimestamp)
-	}
-	if !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) {
-		finalDstTags := srcInfo.UserDefined[xhttp.AmzObjectTagging]
-		if finalDstTags != srcInfo.UserTags {
-			if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
-				return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &finalDstTags)
-			}); s3Error != ErrNone {
+		// Only an in-place COPY implicitly preserves tags. REPLACE writes
+		// the requested set even when its contents happen to match.
+		sameVersion := cpSrcDstSame && selfCopyTargetsSameVersion(srcInfo.VersionID, dstOpts)
+		if !sameVersion || replaceTags {
+			var existingTags string
+			if sameVersion {
+				existingTags = srcInfo.UserTags
+			}
+			if s3Error := authorizeUploadTags(ctx, authReq, dstBucket, dstObject, existingTags, objTags); s3Error != ErrNone {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 				return
 			}
+		}
+		srcInfo.UserDefined[xhttp.AmzObjectTagging] = objTags
+		srcInfo.UserDefined[ReservedMetadataPrefixLower+TaggingTimestamp] = monotonicMetadataTimestamp(UTCNow().Format(time.RFC3339Nano), localTagTimestamp)
+	}
+	// PutObject already authorized objTags from the source (COPY) or request
+	// (REPLACE). Replication can retain different destination tags in either case.
+	if finalDstTags := srcInfo.UserDefined[xhttp.AmzObjectTagging]; finalDstTags != objTags {
+		if s3Error := withScopedReqObject(ctx, dstBucket, dstObject, "", func() APIErrorCode {
+			return authorizeRequestWithTags(ctx, authReq, policy.PutObjectAction, "", &finalDstTags)
+		}); s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
+			return
 		}
 	}
 	// SSE-C rotation snapshots reserved metadata before the tag decision. Its
@@ -2061,7 +2200,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		applyReplicatedObjectLock(srcInfo.UserDefined, storedLock, replicaTrusted,
 			retentionMode, retentionDate, legalHold,
 			dstOpts.ReplicationSourceRetentionTimestamp, dstOpts.ReplicationSourceLegalholdTimestamp)
-		dstOpts.ReplicaLockReconcile = replicaTrusted && dstOpts.VersionID != ""
+		if replicaTrusted && dstOpts.VersionID != "" {
+			dstOpts.enableReplicaLockReconcile(ctx, r, dstBucket, dstObject)
+		}
 
 		if replicaTrusted {
 			// An SSE-C key rotation snapshots every stored reserved key into
@@ -2099,12 +2240,17 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 		srcInfo.UserDefined[ReservedMetadataPrefixLower+ReplicationTimestamp] = UTCNow().Format(time.RFC3339Nano)
 	}
-	// srcInfo.metadataOnly is still cleared below for legacy sources and for
-	// server-side checksum recomputation; both of those rewrite the object data.
+	// Legacy sources and server-side checksum recomputation always need new data.
 	metadataOnly := srcInfo.metadataOnly && !srcInfo.Legacy && !dstOpts.WantServerSideChecksumType.IsSet()
+	rewritesData := copyRewritesObjectData(metadataOnly, copySrcOpts, dstOpts)
+	if rewritesData {
+		// A full copy has its own data. Restore state belongs to the
+		// temporary local copy of the tiered source.
+		for _, key := range restoreFieldKeys {
+			delete(srcInfo.UserDefined, key)
+		}
 
-	// Compression metadata must describe the bytes that are actually stored.
-	if copyRewritesObjectData(metadataOnly, copySrcOpts, dstOpts) {
+		// Compression metadata must describe the bytes that are actually stored.
 		if isDstCompressed {
 			maps.Copy(srcInfo.UserDefined, compressMetadata)
 		} else {
@@ -2112,12 +2258,18 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 			delete(srcInfo.UserDefined, ReservedMetadataPrefix+"actual-size")
 		}
 	} else {
-		maps.Copy(srcInfo.UserDefined, sourceCompressMetadata)
+		preserveCopyTransformMetadata(srcInfo.UserDefined, sourceMetadata)
 	}
 
-	// We need to preserve the encryption headers set in EncryptRequest,
-	// so we do not want to override them, copy them instead.
+	// Apply newly generated encryption metadata last so an in-place SSE-C
+	// key rotation can replace the source seal.
 	maps.Copy(srcInfo.UserDefined, encMetadata)
+
+	// Filter after the merge since key rotation also carries reserved metadata.
+	if sseC && srcInfo.UserDefined[archiveTypeMetadataKey] != archiveTypeEnc {
+		delete(srcInfo.UserDefined, archiveInfoMetadataKey)
+		delete(srcInfo.UserDefined, archiveTypeMetadataKey)
+	}
 
 	// Ensure that metadata does not contain sensitive information
 	crypto.RemoveSensitiveEntries(srcInfo.UserDefined)
@@ -2132,7 +2284,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	// metadataOnly is true indicating that we are not overwriting the object.
 	// if encryption is enabled we do not need explicit "REPLACE" metadata to
 	// be enabled as well - this is to allow for key-rotation.
-	if !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) && !isDirectiveReplace(r.Header.Get(xhttp.AmzTagDirective)) &&
+	if !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) && !replaceTags &&
 		srcInfo.metadataOnly && srcOpts.VersionID == "" &&
 		!crypto.Requested(r.Header) &&
 		!crypto.IsSourceEncrypted(srcInfo.UserDefined) {
@@ -2142,10 +2294,17 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// After we've checked for an invalid copy (above), if a server-side checksum type
-	// is requested, we need to read the source to recompute the checksum.
-	if dstOpts.WantServerSideChecksumType.IsSet() {
-		srcInfo.metadataOnly = false
+	// After validating the request, use the final write plan for both the
+	// lookup of overwritten tiered data and the copy itself.
+	srcInfo.metadataOnly = !rewritesData
+
+	// Other keys were checked above. For a self-copy, wait until the write
+	// plan is final and the request has passed the invalid-copy check.
+	if cpSrcDstSame && selfCopyNeedsQuota(srcInfo.VersionID, dstOpts, rewritesData) {
+		if err := enforceBucketQuotaHard(lockCtx, dstBucket, actualSize); err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
 	}
 
 	var objInfo ObjectInfo
@@ -2180,6 +2339,10 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 		gr.Close()
 		unlockCopy()
 		if err != nil {
+			// A failed destination condition has already written its 412.
+			if isErrPreconditionFailed(err) {
+				return
+			}
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 			return
 		}
@@ -2209,6 +2372,7 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 
 	// Notify object created event.
 	sendEvent(eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    event.ObjectCreatedCopy,
 		BucketName:   dstBucket,
 		Object:       objInfo,
@@ -2227,10 +2391,34 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	}
 }
 
+// A destination PUT compares one strong ETag or wildcard per condition.
+// Reject repeated fields, lists and weak or malformed tags before Header.Get
+// can drop a value or the SDK can repair a missing quote. As on local writes,
+// a single bare ETag is also accepted.
+func validFederatedCopyCondition(values []string) bool {
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) != 1 {
+		return false
+	}
+	v := values[0]
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return !strings.ContainsAny(v[1:len(v)-1], "\" \t")
+	}
+	return v != "" && !strings.ContainsAny(v, "\",/ \t")
+}
+
 // executeFederatedCopy forwards a CopyObject write to a remote federated
 // deployment, stripping reserved internal headers and binding the checksum and
 // metadata returned by the remote instance.
 func executeFederatedCopy(ctx, lockCtx context.Context, r *http.Request, dstBucket, dstObject string, srcInfo ObjectInfo, dstOpts ObjectOptions, objTags string, actualSize int64, afterPut func()) (ObjectInfo, *APIError) {
+	if !validFederatedCopyCondition(r.Header.Values(xhttp.IfMatch)) ||
+		!validFederatedCopyCondition(r.Header.Values(xhttp.IfNoneMatch)) {
+		apiErr := errorCodes.ToAPIErr(ErrInvalidArgument)
+		apiErr.Description = "Federated CopyObject accepts only one strong ETag or * per destination condition"
+		return ObjectInfo{}, &apiErr
+	}
 	dstRecords, err := globalDNSConfig.Get(dstBucket)
 	if err != nil {
 		apiErr := toAPIError(ctx, err)
@@ -2260,6 +2448,14 @@ func executeFederatedCopy(ctx, lockCtx context.Context, r *http.Request, dstBuck
 		ServerSideEncryption: dstOpts.ServerSideEncryption,
 		UserTags:             tag.ToMap(),
 		LegalHold:            miniogo.LegalHoldStatus(forwardedLegalHold),
+	}
+	// Only the destination can check these conditions under its write lock.
+	// The x-amz-copy-source-if-* conditions have already been checked here.
+	if match := r.Header.Get(xhttp.IfMatch); match != "" {
+		opts.SetMatchETag(match)
+	}
+	if noneMatch := r.Header.Get(xhttp.IfNoneMatch); noneMatch != "" {
+		opts.SetMatchETagExcept(noneMatch)
 	}
 	wantChecksumType := dstOpts.WantServerSideChecksumType
 	var checksumHeaderValue string
@@ -2322,6 +2518,18 @@ func newTagProxyAuthorizer(ctx context.Context, r *http.Request, action policy.A
 			return authorizeVersionedRequestWithUnreadTags(ctx, r, action, versionID, readErr)
 		}
 		return authorizeVersionedRequestWithExistingTags(ctx, r, action, versionID, existingTags)
+	}
+}
+
+// newTagWriteAuthorizer checks the tags selected under the write lock. Keep
+// the requested version ID for policy evaluation, even when storage resolves
+// an unqualified request to a specific version.
+func newTagWriteAuthorizer(ctx context.Context, r *http.Request, action policy.Action, versionID string) EvalMetadataFn {
+	return func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+		if authorizeVersionedRequestWithExistingTags(ctx, r, action, versionID, current.UserTags) != ErrNone {
+			return ReplicateDecision{}, errAuthentication
+		}
+		return ReplicateDecision{}, nil
 	}
 }
 
@@ -2463,7 +2671,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateObjectAction)
+	ctx, r, _, replicaTrusted, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, replicationRequestVersion(r), policy.ReplicateObjectAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -2474,7 +2682,21 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if s3Err := authorizeUploadTags(ctx, r, bucket, object, "", requestTags); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
+	}
+
 	if err := enforceBucketQuotaHard(ctx, bucket, size); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+	if crypto.SSECopy.IsRequested(r.Header) {
+		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
+		return
+	}
+	rawSSECReplica, err := isRawSSECReplica(r.Header, replicaTrusted)
+	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
@@ -2491,15 +2713,8 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		delete(metadata, xhttp.AmzBucketReplicationStatus)
 	}
 
-	// A validated raw SSE-C replica carries the source ciphertext and the
-	// source seal. Its bytes must be stored verbatim: default encryption would
-	// overwrite the SSE-C IV and compression would invalidate the ciphertext.
-	rawSSECReplica := isRawSSECReplica(r.Header, replicaTrusted)
-	if crypto.SSECopy.IsRequested(r.Header) {
-		writeErrorResponse(ctx, w, toAPIError(ctx, errInvalidEncryptionParameters), r.URL)
-		return
-	}
-
+	// Default encryption would overwrite the source IV and compression
+	// would invalidate the ciphertext of a raw SSE-C replica.
 	if !rawSSECReplica {
 		// Check if bucket encryption is enabled
 		sseConfig, _ := globalBucketSSEConfigSys.Get(bucket)
@@ -2636,7 +2851,9 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		// object layer re-run it against the version read under the write lock
 		// that guards the replacement, so a newer hold or retention committed in
 		// between is not rolled back, across all pools and encryption modes.
-		opts.ReplicaLockReconcile = isReplicaTrusted(ctx) && opts.VersionID != ""
+		if isReplicaTrusted(ctx) && opts.VersionID != "" {
+			opts.enableReplicaLockReconcile(ctx, r, bucket, object)
+		}
 	}
 	if s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
@@ -2647,9 +2864,6 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		metadata[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 	}
 	var objectEncryptionKey crypto.ObjectKey
-	// rawSSECReplica also gates the branch itself, not just the default-SSE
-	// header that would normally reach it: a trusted peer that sends an
-	// explicit public SSE header alongside a source seal must not re-encrypt.
 	if !rawSSECReplica && crypto.Requested(r.Header) {
 		if crypto.SSEC.IsRequested(r.Header) && crypto.S3.IsRequested(r.Header) {
 			writeErrorResponse(ctx, w, toAPIError(ctx, crypto.ErrIncompatibleEncryptionMethod), r.URL)
@@ -2709,13 +2923,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if r.Header.Get(xMinIOExtract) == "true" && HasSuffix(object, archiveExt) {
-		opts := ObjectOptions{VersionID: objInfo.VersionID, MTime: objInfo.ModTime}
-		if _, err := updateObjectMetadataWithZipInfo(ctx, objectAPI, bucket, object, opts); err != nil {
-			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-			return
-		}
-	}
+	cacheUploadedZIPIndex(ctx, objectAPI, r.Header, &objInfo)
 
 	origETag := objInfo.ETag
 	if kind, encrypted := crypto.IsEncrypted(objInfo.UserDefined); encrypted {
@@ -2750,6 +2958,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 
 	// Notify object created event.
 	evt := eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    event.ObjectCreatedPut,
 		BucketName:   bucket,
 		Object:       objInfo,
@@ -2786,6 +2995,48 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 }
 
+// setSnowballEntryConditions mirrors the tag and storage class merge on the
+// entry's authorization request. Tags belong to the entry, while storage
+// class defaults to the archive value.
+func setSnowballEntryConditions(authHeader, hdrs http.Header) error {
+	authHeader.Del(xhttp.AmzObjectTagging)
+	if raw := hdrs.Get(xhttp.AmzObjectTagging); raw != "" {
+		if _, err := tags.ParseObjectTags(raw); err != nil {
+			// Report tag encoding errors as InvalidTag too. Returning an
+			// entry error lets untar honor the archive's ignore-errors option.
+			return miniogo.ErrorResponse{
+				Code:       "InvalidTag",
+				Message:    err.Error(),
+				StatusCode: http.StatusBadRequest,
+			}
+		}
+		authHeader.Set(xhttp.AmzObjectTagging, raw)
+	}
+	if values := hdrs.Values(xhttp.AmzStorageClass); len(values) > 0 {
+		if values[0] != "" && !storageclass.IsValid(values[0]) {
+			return errInvalidStorageClass
+		}
+		authHeader.Set(xhttp.AmzStorageClass, values[0])
+	}
+	return nil
+}
+
+func extractSnowballMetadata(ctx context.Context, hdrs textproto.MIMEHeader, storageClass string, replicaTrusted bool) (map[string]string, error) {
+	// Check the entry with its inherited class before adding any internal
+	// fields. An explicit entry class, even an empty one, replaces the default.
+	defaults := textproto.MIMEHeader{xhttp.AmzStorageClass: {storageClass}}
+	meta, err := extractMetadata(ctx, defaults, hdrs)
+	if err != nil {
+		return nil, err
+	}
+	if replicaTrusted {
+		if err := extractReplicationMetadataFromMime(ctx, hdrs, meta); err != nil {
+			return nil, err
+		}
+	}
+	return meta, nil
+}
+
 // PutObjectExtractHandler - PUT Object extract is an extended API
 // based off from AWS Snowball feature to auto extract compressed
 // stream will be extracted in the same directory it is stored in
@@ -2807,8 +3058,7 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
-	object, err := unescapePath(vars["object"])
-	if err != nil {
+	if _, err := unescapePath(vars["object"]); err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
@@ -2819,11 +3069,9 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	// Validate the storage class header if present. PutObjectExtract now also
-	// consumes the compatible query value so policy and operation stay aligned.
-	sc, _ := getRequestHeaderOrQueryValue(r, xhttp.AmzStorageClass)
-	if headerStorageClass := r.Header.Get(xhttp.AmzStorageClass); headerStorageClass != "" && !storageclass.IsValid(headerStorageClass) {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidStorageClass), r.URL)
+	sc, err := getRequestStorageClass(r)
+	if err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
 
@@ -2877,10 +3125,14 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return
 	}
 
-	if err := enforceBucketQuotaHard(ctx, bucket, size); err != nil {
+	// Keep the archive size check, then budget the extracted objects against
+	// the same available space. Only entries count towards bucket usage.
+	limit, err := checkBucketQuotaHard(ctx, bucket, size)
+	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
 	}
+	quota := bucketQuotaBudget{bucket: bucket, limit: limit}
 
 	// Snapshot the client's original request headers for per-entry authorization
 	// before applying bucket default encryption to the storage template.
@@ -2921,9 +3173,6 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 	trustedReqParams := extractReqParams(trustedRequest)
 	cleanReqParams := extractReqParams(cleanRequest)
 
-	retPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authRequestBase, policy.PutObjectRetentionAction)
-	holdPerms := isPutActionAllowed(ctx, getRequestAuthType(r), bucket, object, authRequestBase, policy.PutObjectLegalHoldAction)
-
 	getObjectInfo := objectAPI.GetObjectInfo
 
 	respElements := map[string]string{
@@ -2950,18 +3199,44 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 
 	putObjectTar := func(reader io.Reader, info os.FileInfo, object string) error {
 		size := info.Size()
+
+		// Read PAX records once so policy and storage use the same values.
+		versionID := replicationRequestVersion(authRequestBase)
+		var hdrs http.Header
+		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
+			versionID = strings.TrimSpace(tarHdrs.PAXRecords["minio.versionId"])
+			hdrs = make(http.Header)
+			for key, value := range tarHdrs.PAXRecords {
+				if name, ok := strings.CutPrefix(key, "minio.metadata."); ok {
+					hdrs.Set(name, value)
+				}
+			}
+		}
+
 		entryAuthReq := authRequestBase.Clone(ctx)
+		if err := setSnowballEntryConditions(entryAuthReq.Header, hdrs); err != nil {
+			return err
+		}
+
+		// Use the same Object Lock values for policy and storage. Each PAX
+		// field overrides its archive header only for this entry.
+		entryStorageReq := entryRequestBase.Clone(ctx)
+		for _, name := range []string{xhttp.AmzObjectLockMode, xhttp.AmzObjectLockRetainUntilDate, xhttp.AmzObjectLockLegalHold} {
+			if values, ok := hdrs[name]; ok {
+				entryAuthReq.Header[name] = values
+				entryStorageReq.Header[name] = values
+			}
+		}
 		entryS3Err := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectAction, nil, tarCred, tarOwner)
 		if entryS3Err != ErrNone {
 			setTarS3Err(entryS3Err)
 			return errors.New(errorCodes.ToAPIErr(entryS3Err).Code)
 		}
-		entryTrusted, replicaTrusted, trustErr := evaluateReplicationTrustWithCred(entryAuthReq, bucket, object, tarCred, tarOwner, policy.ReplicateObjectAction)
+		entryTrusted, replicaTrusted, trustErr := evaluateReplicationTrustWithCred(entryAuthReq, bucket, object, versionID, tarCred, tarOwner, getObjectInfo)
 		if trustErr != ErrNone {
 			setTarS3Err(trustErr)
 			return errors.New(errorCodes.ToAPIErr(trustErr).Code)
 		}
-		entryStorageReq := entryRequestBase.Clone(ctx)
 		entryCtx := cleanRequestCtx
 		entryReq := cloneRequestWithoutReplicationHeaders(cleanRequestCtx, entryStorageReq)
 		reqParams := cleanReqParams
@@ -2969,6 +3244,29 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			entryCtx = trustedRequestCtx
 			entryReq = entryStorageReq.WithContext(trustedRequestCtx)
 			reqParams = trustedReqParams
+		} else {
+			stripReplicationRequestHeaders(entryAuthReq.Header)
+			// setSnowballEntryConditions installed only this entry's validated tags.
+			if entryAuthReq.Header.Get(xhttp.AmzObjectTagging) != "" {
+				if code := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectTaggingAction, nil, tarCred, tarOwner); code != ErrNone {
+					setTarS3Err(code)
+					return errors.New(errorCodes.ToAPIErr(code).Code)
+				}
+			}
+		}
+
+		var entryMetadata map[string]string
+		if hdrs != nil {
+			if !entryTrusted {
+				stripReplicationRequestHeaders(hdrs)
+			}
+			var err error
+			entryMetadata, err = extractSnowballMetadata(entryCtx, textproto.MIMEHeader(hdrs), sc, replicaTrusted)
+			if err != nil {
+				return err
+			}
+		} else {
+			hdrs = entryReq.Header
 		}
 		metadata := map[string]string{
 			xhttp.AmzStorageClass: sc, // save same storage-class as incoming stream.
@@ -3012,52 +3310,31 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			metadata[ReservedMetadataPrefixLower+ReplicaTimestamp] = UTCNow().Format(time.RFC3339Nano)
 		}
 
-		var (
-			versionID string
-			hdrs      http.Header
-		)
-
-		if tarHdrs, ok := info.Sys().(*tar.Header); ok && len(tarHdrs.PAXRecords) > 0 {
-			versionID = tarHdrs.PAXRecords["minio.versionId"]
-			hdrs = make(http.Header)
-			for k, v := range tarHdrs.PAXRecords {
-				if k == "minio.versionId" {
-					continue
-				}
-				if after, ok0 := strings.CutPrefix(k, "minio.metadata."); ok0 {
-					k = after
-					hdrs.Set(k, v)
-				}
-			}
-			if !entryTrusted {
-				stripReplicationRequestHeaders(hdrs)
-			}
-			m, err := extractMetadata(entryCtx, textproto.MIMEHeader(hdrs))
-			if err != nil {
-				return err
-			}
-			if replicaTrusted {
-				if err = extractReplicationMetadataFromMime(entryCtx, textproto.MIMEHeader(hdrs), m); err != nil {
-					return err
-				}
-			}
-			maps.Copy(metadata, m)
-		} else {
-			versionID = entryReq.Form.Get(xhttp.VersionID)
-			hdrs = entryReq.Header
-		}
+		// Entry fields override archive defaults and replication fields.
+		maps.Copy(metadata, entryMetadata)
 
 		opts, err := putOpts(entryCtx, bucket, object, versionID, hdrs, metadata, entryTrusted)
 		if err != nil {
 			return err
 		}
 
+		// Modification time orders versions even when versioning is suspended.
+		// Ordinary imports may keep past entry times only on unversioned keys.
+		now := UTCNow()
 		opts.MTime = info.ModTime()
-		if opts.MTime.Unix() <= 0 {
-			opts.MTime = UTCNow()
+		keepsVersions := opts.Versioned || opts.VersionSuspended
+		if opts.MTime.Unix() <= 0 || (!entryTrusted && (keepsVersions || opts.MTime.After(now))) {
+			opts.MTime = now
 		}
 		opts.IndexCB = idxCb
 
+		// Check lock permissions on the extracted key using the same client
+		// headers as the entry's PutObject check, without bucket SSE defaults.
+		retPerms := isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectRetentionAction, nil, tarCred, tarOwner)
+		holdPerms := ErrNone
+		if objectlock.IsObjectLockLegalHoldRequested(entryReq.Header) {
+			holdPerms = isPutActionAllowedWithCred(bucket, object, entryAuthReq, policy.PutObjectLegalHoldAction, nil, tarCred, tarOwner)
+		}
 		retentionMode, retentionDate, legalHold, s3err := checkPutObjectLockAllowed(entryCtx, entryReq, bucket, object, getObjectInfo, retPerms, holdPerms, replicaTrusted)
 		if s3err == ErrNone && retentionMode.Valid() {
 			metadata[strings.ToLower(xhttp.AmzObjectLockMode)] = string(retentionMode)
@@ -3120,9 +3397,12 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 			}
 		}
 
-		// Create the object..
+		if err := quota.reserve(actualSize); err != nil {
+			return err
+		}
 		objInfo, err := putObject(ctx, bucket, object, pReader, opts)
 		if err != nil {
+			quota.release(actualSize)
 			return err
 		}
 
@@ -3156,7 +3436,31 @@ func (api objectAPIHandlers) PutObjectExtractHandler(w http.ResponseWriter, r *h
 		return nil
 	}
 
-	err = untar(ctx, hreader, putObjectTar, opts)
+	// A digest in the request headers covers the entire upload. Verify it
+	// before untar can publish the first entry. Chunked uploads with only
+	// a trailing checksum can still stream directly into untar.
+	body := &snowballBody{src: hreader}
+	var archive io.Reader = body
+	checksum := hreader.ContentCRCType()
+	if size > 0 && (md5hex != "" || sha256hex != "" || (checksum.IsSet() && !checksum.Trailing())) {
+		staged, err := body.stage(ctx, objectAPI)
+		if err != nil {
+			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+			return
+		}
+		defer staged.Close()
+		archive = staged
+	}
+
+	err = untar(ctx, archive, putObjectTar, opts)
+	// The tar end marker can precede padding, the last chunk and trailers.
+	// Finish the upload before returning its ETag and checksum. Preserve
+	// the original body error even if a decoder buffered or wrapped it.
+	if body.err != nil && body.err != io.EOF {
+		err = body.err
+	} else if err == nil && body.err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
 	if code := APIErrorCode(tarS3Err.Load()); code != ErrNone {
 		s3Err = code
 		if err == nil {
@@ -3219,7 +3523,8 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
 	}
-	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, policy.ReplicateDeleteAction)
+	requestVersionID := reqInfo.VersionID
+	ctx, r, trustedReplication, replica, trustErr := resolveWriteReplicationTrust(ctx, r, bucket, object, requestVersionID, policy.ReplicateDeleteAction, objectAPI.GetObjectInfo)
 	if trustErr != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(trustErr), r.URL)
 		return
@@ -3228,11 +3533,22 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	if trustedReplication {
 		s3Error = authorizeReplicationDelete(ctx, r)
 	} else {
-		s3Error = authorizeRequest(ctx, r, deleteObjectAction(reqInfo.VersionID))
+		s3Error = authorizeRequest(ctx, r, deleteObjectAction(requestVersionID))
 	}
 	if s3Error != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL)
 		return
+	}
+	forceDelete, _ := strconv.ParseBool(r.Header.Get(xhttp.MinIOForceDelete))
+	if forceDelete {
+		// A prefix delete covers multiple keys and versions. Require the same
+		// bucket permissions as a forced DeleteBucket in addition to the object grant.
+		for _, action := range []policy.Action{policy.DeleteBucketAction, policy.ForceDeleteBucketAction} {
+			if code := authorizeBucketRequest(ctx, r, action); code != ErrNone {
+				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(code), r.URL)
+				return
+			}
+		}
 	}
 	if _, ok := r.Header[xhttp.MinIOSourceReplicationCheck]; ok {
 		// requests to just validate replication settings and permissions are not allowed to delete data
@@ -3250,7 +3566,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	// Check before delOpts reads bucket versioning: unavailable bucket metadata
 	// must fail the request before a force-delete can reach the object layer.
-	if forceDelete, _ := strconv.ParseBool(r.Header.Get(xhttp.MinIOForceDelete)); forceDelete {
+	if forceDelete {
 		rcfg, err := globalBucketObjectLockSys.Get(bucket)
 		if err != nil {
 			writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -3287,6 +3603,12 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	os := newObjSweeper(bucket, object).WithVersion(opts.VersionID).WithVersioning(opts.Versioned, opts.VersionSuspended)
 
 	opts.SetEvalMetadataFn(func(oi *ObjectInfo, gerr error) (dsc ReplicateDecision, err error) {
+		// Recheck the tags under the delete lock before accepting the replica.
+		if trustedReplication {
+			if err := recheckReplicationPermission(ctx, r, policy.ReplicateDeleteAction, bucket, object, requestVersionID, *oi, gerr); err != nil {
+				return dsc, err
+			}
+		}
 		if replica { // no need to check replication on receiver
 			return dsc, nil
 		}
@@ -3358,9 +3680,11 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		}
 		if isErrObjectNotFound(err) || isErrVersionNotFound(err) {
 			if opts.HasIfMatch {
-				// A conditional (If-Match) delete cannot satisfy its
-				// precondition against a missing object, so surface the
-				// not-found error instead of the idempotent 204 response.
+				// delOpts selects the null version internally for directories.
+				// Only an explicit version selector should surface NoSuchVersion.
+				if isErrVersionNotFound(err) && isDirObject(object) && !r.URL.Query().Has(xhttp.VersionID) {
+					err = ObjectNotFound{Bucket: bucket, Object: object}
+				}
 				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 				return
 			}
@@ -3398,6 +3722,7 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 
 	// Notify object deleted event.
 	sendEvent(eventArgs{
+		mirrorReplay: r.Header.Get(mirrorReplayHeader) == mirrorReplayActive,
 		EventName:    eventName,
 		BucketName:   bucket,
 		Object:       objInfo,
@@ -3407,7 +3732,10 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 		Host:         handlers.GetSourceIP(r),
 	})
 
-	if objInfo.ReplicationStatus == replication.Pending || objInfo.VersionPurgeStatus == replication.VersionPurgePending {
+	// A reused marker can still be pending from an earlier DELETE.
+	// Only schedule work selected by this request.
+	if objInfo.replicationDecision != "" && (objInfo.ReplicationStatus == replication.Pending ||
+		objInfo.VersionPurgeStatus.Pending()) {
 		dmVersionID := ""
 		versionID := ""
 		if objInfo.DeleteMarker && objInfo.VersionPurgeStatus.Empty() {
@@ -3436,6 +3764,14 @@ func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.
 	}
 }
 
+// setLegalHoldCondition replaces both policy key spellings with one value
+// under the canonical key used by getConditionValues for Object Lock.
+func setLegalHoldCondition(conditions map[string][]string, status string) {
+	key := strings.TrimPrefix(xhttp.AmzObjectLockLegalHold, "X-Amz-")
+	delete(conditions, strings.ToLower(key))
+	conditions[key] = []string{status}
+}
+
 // PutObjectLegalHoldHandler - set legal hold configuration to object,
 func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r *http.Request) {
 	ctx := newContext(r, w, "PutObjectLegalHold")
@@ -3456,23 +3792,16 @@ func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r 
 		return
 	}
 
-	// Check permissions to perform this legal hold operation
-	if s3Err := checkRequestAuthType(ctx, r, policy.PutObjectLegalHoldAction, bucket, object); s3Err != ErrNone {
+	if s3Err := authenticateRequest(ctx, r, policy.PutObjectLegalHoldAction); s3Err != ErrNone {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
 		return
 	}
 
-	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{}); err != nil {
-		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-		return
-	}
+	// Limit buffering for signed digests before the checksum wrapper is
+	// installed. The XML parser applies its read limit to all requests.
+	setVerifiedBodyLimit(r, objectlock.MaxObjectLockConfigSize)
 	if !validateLengthAndChecksum(r) {
 		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentMD5), r.URL)
-		return
-	}
-
-	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); !rcfg.LockEnabled {
-		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidBucketObjectLockConfiguration), r.URL)
 		return
 	}
 
@@ -3481,6 +3810,26 @@ func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r 
 		apiErr := errorCodes.ToAPIErr(ErrMalformedXML)
 		apiErr.Description = err.Error()
 		writeErrorResponse(ctx, w, apiErr, r.URL)
+		return
+	}
+
+	// Evaluate IAM and bucket policies with the same status we store.
+	status := string(legalHold.Status)
+	reqInfo := logger.GetReqInfo(ctx)
+	conditions := getConditionValues(r, "", reqInfo.Cred)
+	setLegalHoldCondition(conditions, status)
+	if s3Err := isPutActionAllowedWithConditions(bucket, object, policy.PutObjectLegalHoldAction, conditions, reqInfo.Cred, reqInfo.Owner); s3Err != ErrNone {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL)
+		return
+	}
+
+	if _, err := objectAPI.GetBucketInfo(ctx, bucket, BucketOptions{}); err != nil {
+		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
+		return
+	}
+
+	if rcfg, _ := globalBucketObjectLockSys.Get(bucket); !rcfg.LockEnabled {
+		writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrInvalidBucketObjectLockConfiguration), r.URL)
 		return
 	}
 
@@ -3494,7 +3843,7 @@ func (api objectAPIHandlers) PutObjectLegalHoldHandler(w http.ResponseWriter, r 
 		MTime:     opts.MTime,
 		VersionID: opts.VersionID,
 		EvalMetadataFn: func(oi *ObjectInfo, gerr error) (ReplicateDecision, error) {
-			oi.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = strings.ToUpper(string(legalHold.Status))
+			oi.UserDefined[strings.ToLower(xhttp.AmzObjectLockLegalHold)] = status
 			oi.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp] = monotonicMetadataTimestamp(UTCNow().Format(time.RFC3339Nano), oi.UserDefined[ReservedMetadataPrefixLower+ObjectLockLegalHoldTimestamp])
 
 			dsc := mustReplicate(ctx, bucket, object, oi.getMustReplicateOptions(replication.MetadataReplicationType, opts))
@@ -4014,7 +4363,7 @@ func (api objectAPIHandlers) PutObjectTaggingHandler(w http.ResponseWriter, r *h
 		opts.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 	}
 
-	// Put object tags
+	opts.EvalMetadataFn = newTagWriteAuthorizer(ctx, r, policy.PutObjectTaggingAction, opts.VersionID)
 	objInfo, err = objAPI.PutObjectTags(ctx, bucket, object, tagsStr, opts)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -4142,6 +4491,7 @@ func (api objectAPIHandlers) DeleteObjectTaggingHandler(w http.ResponseWriter, r
 		opts.UserDefined[ReservedMetadataPrefixLower+ReplicationStatus] = dsc.PendingStatus()
 	}
 
+	opts.EvalMetadataFn = newTagWriteAuthorizer(ctx, r, policy.DeleteObjectTaggingAction, opts.VersionID)
 	oi, err = objAPI.DeleteObjectTags(ctx, bucket, object, opts)
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
@@ -4303,57 +4653,17 @@ func (api objectAPIHandlers) PostRestoreObjectHandler(w http.ResponseWriter, r *
 		UserAgent:  r.UserAgent(),
 		Host:       handlers.GetSourceIP(r),
 	})
-	// now process the restore in background
+	if rreq.Type == SelectRestoreRequest {
+		// SELECT restores acknowledge the output path but never store results.
+		// Skip the query and its tier reads since the result would be discarded.
+		return
+	}
+
 	go func() {
 		rctx := GlobalContext
 		// The restore releases the lock it was handed; this covers a path
 		// that does not reach it. Releasing twice is a no-op.
 		defer owner.release()
-		if !rreq.SelectParameters.IsEmpty() {
-			actualSize, err := objInfo.GetActualSize()
-			if err != nil {
-				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				return
-			}
-
-			objectRSC := s3select.NewObjectReadSeekCloser(
-				func(offset int64) (io.ReadCloser, error) {
-					rs := &HTTPRangeSpec{
-						IsSuffixLength: false,
-						Start:          offset,
-						End:            -1,
-					}
-					return getTransitionedObjectReader(rctx, bucket, object, rs, r.Header,
-						objInfo, ObjectOptions{VersionID: objInfo.VersionID})
-				},
-				actualSize,
-			)
-			defer objectRSC.Close()
-			if err = rreq.SelectParameters.Open(objectRSC); err != nil {
-				if serr, ok := err.(s3select.SelectError); ok {
-					encodedErrorResponse := encodeResponse(APIErrorResponse{
-						Code:       serr.ErrorCode(),
-						Message:    serr.ErrorMessage(),
-						BucketName: bucket,
-						Key:        object,
-						Resource:   r.URL.Path,
-						RequestID:  w.Header().Get(xhttp.AmzRequestID),
-						HostID:     globalDeploymentID(),
-					})
-					writeResponse(w, serr.HTTPStatusCode(), encodedErrorResponse, mimeXML)
-				} else {
-					writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
-				}
-				return
-			}
-			nr := httptest.NewRecorder()
-			rw := xhttp.NewResponseRecorder(nr)
-			rw.LogErrBody = true
-			rw.LogAllBody = true
-			rreq.SelectParameters.Evaluate(rw)
-			rreq.SelectParameters.Close()
-			return
-		}
 		// The versioning context and the explicit version POST resolved.
 		restoreOpts := ObjectOptions{
 			Transition: TransitionOptions{

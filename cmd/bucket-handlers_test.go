@@ -28,11 +28,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 )
+
+type failedBucketRegistration struct{ federationTestDNS }
+
+func (failedBucketRegistration) Put(bucket string) error {
+	return InsufficientWriteQuorum{Bucket: bucket}
+}
 
 func TestCreateBucketObjectLockRetry(t *testing.T) {
 	ctx := t.Context()
@@ -42,6 +50,7 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	withLock := map[string]string{xhttp.AmzObjectLockEnabled: "true"}
+	forceLock := map[string]string{xhttp.AmzObjectLockEnabled: "true", xhttp.MinIOForceCreate: "true"}
 	checkRetry := func(t *testing.T, bucket string, headers map[string]string, status int, code string) {
 		t.Helper()
 		req, err := newTestSignedRequestV4(http.MethodPut, "/"+bucket, 0, nil, globalActiveCred.AccessKey, globalActiveCred.SecretKey, headers)
@@ -50,12 +59,51 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-		if got := apiErrorCode(t, rec); rec.Code != status || got != code {
-			t.Fatalf("duplicate create for %s: got %d %s, want %d %s", bucket, rec.Code, got, status, code)
+		if rec.Code != status {
+			t.Fatalf("create %s: got %d %s, want %d", bucket, rec.Code, rec.Body.String(), status)
+		}
+		if status == http.StatusOK {
+			if got := rec.Header().Get(xhttp.Location); got != "/"+bucket {
+				t.Fatalf("create %s: unexpected location %q", bucket, got)
+			}
+		} else if got := apiErrorCode(t, rec); got != code {
+			t.Fatalf("create %s: got %s, want %s", bucket, got, code)
 		}
 	}
 	checkRetry(t, locked, withLock, http.StatusConflict, "BucketAlreadyOwnedByYou")
 	checkRetry(t, ordinary, nil, http.StatusConflict, "BucketAlreadyOwnedByYou")
+	t.Run("forced create", func(t *testing.T) {
+		key := pathJoin(bucketMetaPrefix, ordinary, bucketMetadataFile)
+		before, err := readConfig(ctx, z, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkRetry(t, ordinary, forceLock, http.StatusConflict, "InvalidBucketState")
+		if after, err := readConfig(ctx, z, key); err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("ordinary bucket metadata changed: %v", err)
+		}
+		checkRetry(t, ordinary, map[string]string{xhttp.MinIOForceCreate: "true"}, http.StatusOK, "")
+		for _, bucket := range []string{locked, getRandomBucketName()} {
+			checkRetry(t, bucket, forceLock, http.StatusOK, "")
+			meta, err := readBucketMetadata(ctx, z, bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := meta.hasFullObjectLock(); err != nil || !ok {
+				t.Fatalf("expected full object lock on %s: %v", bucket, err)
+			}
+		}
+	})
+	t.Run("registration failure preserves a verified retry", func(t *testing.T) {
+		previous := globalDNSConfig
+		globalDNSConfig = failedBucketRegistration{}
+		t.Cleanup(func() { globalDNSConfig = previous })
+		checkRetry(t, ordinary, forceLock, http.StatusConflict, "InvalidBucketState")
+		checkRetry(t, locked, forceLock, http.StatusServiceUnavailable, "SlowDownWrite")
+		if _, err := z.GetBucketInfo(ctx, locked, BucketOptions{NoMetadata: true}); err != nil {
+			t.Fatalf("existing bucket lost after registration failure: %v", err)
+		}
+	})
 	t.Run("ordinary bucket with site replication", func(t *testing.T) {
 		peerEvents := recordBucketConfigPeer(t, globalActiveCred)
 		key := pathJoin(bucketMetaPrefix, ordinary, bucketMetadataFile)
@@ -64,6 +112,12 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkRetry(t, ordinary, withLock, http.StatusConflict, "InvalidBucketState")
+		// The peer fixture starts without a confirmed replication group.
+		checkRetry(t, locked, forceLock, http.StatusInternalServerError, "InternalError")
+		globalSiteReplicationSys.Lock()
+		globalSiteReplicationSys.state.bucketScope = "group"
+		globalSiteReplicationSys.Unlock()
+		checkRetry(t, ordinary, forceLock, http.StatusConflict, "InvalidBucketState")
 		if len(peerEvents()) != 0 {
 			t.Fatal("duplicate create sent a configuration update to the peer")
 		}
@@ -83,6 +137,7 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 			return OfflineDisk
 		}))
 		checkRetry(t, locked, withLock, http.StatusServiceUnavailable, "SlowDownRead")
+		checkRetry(t, locked, forceLock, http.StatusServiceUnavailable, "SlowDownRead")
 	})
 	t.Run("bare volume and standalone legacy config", func(t *testing.T) {
 		bucket := getRandomBucketName()
@@ -90,11 +145,13 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkRetry(t, bucket, withLock, http.StatusConflict, "InvalidBucketState")
+		checkRetry(t, bucket, forceLock, http.StatusConflict, "InvalidBucketState")
 		key := pathJoin(bucketMetaPrefix, bucket, legacyBucketObjectLockEnabledConfigFile)
 		if err := saveConfig(ctx, z, key, []byte(legacyBucketObjectLockEnabledConfig)); err != nil {
 			t.Fatal(err)
 		}
 		checkRetry(t, bucket, withLock, http.StatusConflict, "BucketAlreadyOwnedByYou")
+		checkRetry(t, bucket, forceLock, http.StatusOK, "")
 		if _, err := readBucketMetadata(ctx, z, bucket); !errors.Is(err, errConfigNotFound) {
 			t.Fatalf("expected no consolidated metadata after retry, got %v", err)
 		}
@@ -134,6 +191,11 @@ func TestCreateBucketObjectLockRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkRetry(t, locked, withLock, http.StatusConflict, tc.code)
+			if tc.code == "BucketAlreadyOwnedByYou" {
+				checkRetry(t, locked, forceLock, http.StatusOK, "")
+			} else {
+				checkRetry(t, locked, forceLock, http.StatusConflict, tc.code)
+			}
 			if after, err := readConfig(ctx, z, key); err != nil || !bytes.Equal(after, raw) {
 				t.Fatalf("persisted metadata changed: %v", err)
 			}
@@ -177,6 +239,53 @@ func testListObjectsNonExistentBucketHandler(_ ObjectLayer, instanceType, _ stri
 		if apiErr.Code != "NoSuchBucket" {
 			t.Errorf("%s: %s: expected NoSuchBucket, got %q", instanceType, tc.name, apiErr.Code)
 		}
+	}
+}
+
+func TestPutBucketTaggingHandler(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testPutBucketTaggingHandler})
+}
+
+func testPutBucketTaggingHandler(_ ObjectLayer, instanceType, bucket string, router http.Handler, owner auth.Credentials, t *testing.T) {
+	const doc = `<Tagging><TagSet><Tag><Key>team</Key><Value>storage</Value></Tag></TagSet></Tagging>`
+	const missing = "missing-bucket"
+	for _, tc := range []struct {
+		name, bucket string
+		creds        auth.Credentials
+		status       int
+		code         string
+	}{
+		{"anonymous", bucket, auth.Credentials{}, http.StatusForbidden, "AccessDenied"},
+		{"anonymous missing bucket", missing, auth.Credentials{}, http.StatusForbidden, "AccessDenied"},
+		{"owner missing bucket", missing, owner, http.StatusNotFound, "NoSuchBucket"},
+		{"owner", bucket, owner, http.StatusOK, ""},
+	} {
+		t.Run(instanceType+"/"+tc.name, func(t *testing.T) {
+			body := strings.NewReader(doc)
+			target := makeTestTargetURL("", tc.bucket, "", url.Values{"tagging": {""}})
+			req, err := newTestSignedRequestV4(http.MethodPut, target, body.Size(), body, tc.creds.AccessKey, tc.creds.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("got status %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.code != "" {
+				if got := apiErrorCode(t, rec); got != tc.code {
+					t.Errorf("got error %q, want %q", got, tc.code)
+				}
+				return
+			}
+			tags, _, err := globalBucketMetadataSys.GetTaggingConfig(tc.bucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tags.ToMap()["team"]; got != "storage" {
+				t.Errorf("got team tag %q, want storage", got)
+			}
+		})
 	}
 }
 
@@ -795,6 +904,197 @@ func testListBucketsHandler(obj ObjectLayer, instanceType, bucketName string, ap
 	ExecObjectLayerAPINilTest(t, "", "", instanceType, apiRouter, nilReq)
 }
 
+func TestDeleteObjectsRequestFields(t *testing.T) {
+	const body = `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+		<Object>
+			<Key>docs/a&amp;b</Key>
+			<DeleteMarkerReplicationStatus>ignored</DeleteMarkerReplicationStatus>
+			<VersionPurgeStatus>ignored</VersionPurgeStatus>
+			<VersionPurgeStatuses>ignored</VersionPurgeStatuses>
+			<ReplicateDecisionStr>ignored</ReplicateDecisionStr>
+			<VersionId>null</VersionId>
+		</Object>
+		<Quiet>true</Quiet>
+	</Delete>`
+	var req DeleteObjectsRequest
+	if err := xmlDecoder(strings.NewReader(body), &req, maxDeleteRequestSize); err != nil {
+		t.Fatal(err)
+	}
+	if !req.Quiet || len(req.Objects) != 1 {
+		t.Fatalf("quiet=%v, objects=%d", req.Quiet, len(req.Objects))
+	}
+	want := ObjectToDelete{ObjectV: ObjectV{ObjectName: "docs/a&b", VersionID: nullVersionID}}
+	if got := req.Objects[0]; got != want {
+		t.Fatalf("decoded object = %+v, want %+v", got, want)
+	}
+}
+
+func TestDeleteObjectsRequestLimit(t *testing.T) {
+	// A full batch of escaped, maximum-length keys and version IDs must fit.
+	const version = "384be953-12b9-4be0-88ab-1cbf272db48d"
+	entry := "<Object><Key>" + strings.Repeat("&quot;", 1024) + "</Key><VersionId>" + version + "</VersionId></Object>"
+	body := `<Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/">` + strings.Repeat(entry, maxDeleteList) + "<Quiet>true</Quiet></Delete>"
+	var req DeleteObjectsRequest
+	if err := xmlDecoder(strings.NewReader(body), &req, maxDeleteRequestSize); err != nil {
+		t.Fatal(err)
+	}
+	if !req.Quiet || len(req.Objects) != maxDeleteList {
+		t.Fatalf("quiet=%v, objects=%d", req.Quiet, len(req.Objects))
+	}
+	want := ObjectV{ObjectName: strings.Repeat(`"`, 1024), VersionID: version}
+	for i, obj := range req.Objects {
+		if obj.ObjectV != want {
+			t.Fatalf("unexpected key or version at index %d", i)
+		}
+	}
+
+	// Stop at the opening tag of the first object beyond the limit.
+	prefix := "<Delete>" + strings.Repeat("<Object><Key>item</Key></Object>", maxDeleteList) + "<Object>"
+	d := xml.NewDecoder(strings.NewReader(prefix + "<Key>next</Key></Object></Delete>"))
+	var over DeleteObjectsRequest
+	if err := d.Decode(&over); !errors.Is(err, errTooManyDeleteObjects) {
+		t.Fatalf("extra object: got %v, want %v", err, errTooManyDeleteObjects)
+	}
+	if len(over.Objects) != maxDeleteList || d.InputOffset() != int64(len(prefix)) {
+		t.Fatalf("decoded %d objects through byte %d, want %d through byte %d", len(over.Objects), d.InputOffset(), maxDeleteList, len(prefix))
+	}
+}
+
+func TestAPIDeleteMultipleObjectsLimits(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const entry = "<Object><Key>item</Key></Object>"
+	full := "<Delete>" + strings.Repeat(entry, maxDeleteList) + "</Delete>"
+	extra := "<Delete>" + strings.Repeat(entry, maxDeleteList+1) + "</Delete>"
+	for _, tc := range []struct {
+		name, body, accessKey string
+		declaredSize          int64
+		want                  APIErrorCode
+	}{
+		{"full batch", full, globalActiveCred.AccessKey, 0, ErrNone},
+		{"empty batch", "<Delete/>", globalActiveCred.AccessKey, 0, ErrMalformedXML},
+		{"incomplete object", "<Delete><Object>", globalActiveCred.AccessKey, 0, ErrMalformedXML},
+		{"extra object", extra, globalActiveCred.AccessKey, 0, ErrMalformedXML},
+		{"anonymous", extra, "", 0, ErrMalformedXML},
+		{"authentication takes precedence", extra, "Invalid-AccessID", 0, ErrInvalidAccessKeyID},
+		{"declared size", full, globalActiveCred.AccessKey, maxDeleteRequestSize + 1, ErrEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			size := tc.declaredSize
+			if size == 0 {
+				size = int64(len(tc.body))
+			}
+			req, err := newTestSignedRequestV4(http.MethodPost, getDeleteMultipleObjectsURL("", bucket),
+				size, strings.NewReader(tc.body), tc.accessKey, globalActiveCred.SecretKey, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if tc.want == ErrNone {
+				var resp DeleteObjectsResponse
+				if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &resp) != nil || len(resp.Errors) != 0 || len(resp.DeletedObjects) != maxDeleteList {
+					t.Fatalf("status %d, deleted %d, errors %d", rec.Code, len(resp.DeletedObjects), len(resp.Errors))
+				}
+				return
+			}
+			want := errorCodes[tc.want]
+			if got := apiErrorCode(t, rec); rec.Code != want.HTTPStatusCode || got != want.Code {
+				t.Fatalf("got %d %s, want %d %s", rec.Code, got, want.HTTPStatusCode, want.Code)
+			}
+		})
+	}
+}
+
+func TestAPIDeleteMultipleObjectsNames(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reserved = "album" + globalDirSuffix
+	body := encodeResponse(DeleteObjectsRequest{Objects: []ObjectToDelete{
+		{ObjectV: ObjectV{ObjectName: reserved}},
+		{ObjectV: ObjectV{ObjectName: "photos/"}},
+		{ObjectV: ObjectV{ObjectName: reserved, VersionID: nullVersionID}},
+	}})
+	rec := r5Request(t, router, globalActiveCred, http.MethodPost, getDeleteMultipleObjectsURL("", bucket), string(body), nil)
+	var resp DeleteObjectsResponse
+	if rec.Code != http.StatusOK || xml.Unmarshal(rec.Body.Bytes(), &resp) != nil {
+		t.Fatalf("HTTP %d: %s", rec.Code, rec.Body)
+	}
+	if len(resp.Errors) != 2 {
+		t.Fatalf("unexpected per-key errors: %+v", resp.Errors)
+	}
+	for i, version := range []string{"", nullVersionID} {
+		got := resp.Errors[i]
+		if got.Key != reserved || got.VersionID != version || got.Code != errorCodes[ErrInvalidObjectName].Code {
+			t.Errorf("error %d = %+v, want invalid name for %q version %q", i, got, reserved, version)
+		}
+	}
+	if len(resp.DeletedObjects) != 1 || resp.DeletedObjects[0].ObjectName != "photos/" {
+		t.Errorf("unexpected successes: %+v", resp.DeletedObjects)
+	}
+}
+
+func TestAPIDeleteMultipleObjectsChecksum(t *testing.T) {
+	z, _ := bulkDeletePools(t, 1)
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, []string{"DeleteMultipleObjects"}, MakeBucketOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := []byte("<Delete><Object><Key>item</Key></Object></Delete>")
+	for _, tc := range []struct {
+		name string
+		sha  string
+		want APIErrorCode
+	}{
+		{"matching digests", getSHA256Hash(doc), ErrNone},
+		{"SHA256 mismatch", getSHA256Hash([]byte("other")), ErrContentSHA256Mismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			src := strings.NewReader("value")
+			if _, err := z.PutObject(ctx, bucket, "item", mustGetPutObjReader(t, src, src.Size(), "", ""), ObjectOptions{}); err != nil {
+				t.Fatal(err)
+			}
+
+			req, err := newTestRequest(http.MethodPost, getDeleteMultipleObjectsURL("", bucket), int64(len(doc)), bytes.NewReader(doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A transport checksum and a signed payload digest are independent.
+			req.Header.Del(xhttp.ContentMD5)
+			req.Header.Set(xhttp.AmzChecksumCRC32, mustChecksum(t, hash.ChecksumCRC32, doc))
+			req.Header.Set(xhttp.AmzContentSha256, tc.sha)
+			if err := signRequestV4(req, globalActiveCred.AccessKey, globalActiveCred.SecretKey); err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if tc.want != ErrNone {
+				want := errorCodes[tc.want]
+				if got := apiErrorCode(t, rec); rec.Code != want.HTTPStatusCode || got != want.Code {
+					t.Fatalf("got %d %s, want %d %s", rec.Code, got, want.HTTPStatusCode, want.Code)
+				}
+				if got := bulkDeleteBody(t, z, bucket, "item", ""); got != "value" {
+					t.Fatalf("expected original object, got %q", got)
+				}
+				return
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("delete status %d: %s", rec.Code, rec.Body.String())
+			}
+			if _, err := z.GetObjectInfo(ctx, bucket, "item", ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("expected object to be deleted, got %v", err)
+			}
+		})
+	}
+}
+
 // Wrapper for calling DeleteMultipleObjects HTTP handler tests for both Erasure multiple disks and single node setup.
 func TestAPIDeleteMultipleObjectsHandler(t *testing.T) {
 	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{t: t, objAPITest: testAPIDeleteMultipleObjectsHandler, endpoints: []string{"DeleteMultipleObjects", "PutBucketPolicy"}})
@@ -1043,13 +1343,14 @@ func testAPIDeleteMultipleObjectsHandler(obj ObjectLayer, instanceType, bucketNa
 		var req *http.Request
 		var actualContent []byte
 
+		body := bytes.NewReader(testCase.objects)
 		// Generate a signed or anonymous request based on the testCase
 		if testCase.accessKey != "" {
 			req, err = newTestSignedRequestV4(http.MethodPost, getDeleteMultipleObjectsURL("", testCase.bucket),
-				int64(len(testCase.objects)), bytes.NewReader(testCase.objects), testCase.accessKey, testCase.secretKey, nil)
+				int64(len(testCase.objects)), body, testCase.accessKey, testCase.secretKey, nil)
 		} else {
 			req, err = newTestRequest(http.MethodPost, getDeleteMultipleObjectsURL("", testCase.bucket),
-				int64(len(testCase.objects)), bytes.NewReader(testCase.objects))
+				int64(len(testCase.objects)), body)
 		}
 		if err != nil {
 			t.Fatalf("Failed to create HTTP request for DeleteMultipleObjects: <ERROR> %v", err)
@@ -1063,6 +1364,10 @@ func testAPIDeleteMultipleObjectsHandler(obj ObjectLayer, instanceType, bucketNa
 		// Assert the response code with the expected status.
 		if rec.Code != testCase.expectedRespStatus {
 			t.Errorf("Test %d: MinIO %s: Expected the response status to be `%d`, but instead found `%d`", i, instanceType, testCase.expectedRespStatus, rec.Code)
+		}
+
+		if testCase.expectedRespStatus == http.StatusForbidden && body.Len() != len(testCase.objects) {
+			t.Errorf("Test %d: read the object list before authenticating the request", i)
 		}
 
 		// read the response body.

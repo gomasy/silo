@@ -21,16 +21,21 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
 	"reflect"
 	"sort"
+	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,6 +45,45 @@ import (
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/tinylib/msgp/msgp"
 )
+
+func TestReadXLMetaNoDataErrorClassification(t *testing.T) {
+	header := append(xlHeader[:], xlVersionCurrent[:]...)
+	for _, invalid := range [][]byte{
+		{0xc6, 0},             // truncated bytes header
+		{0xc1},                // invalid bytes header
+		{0xc4, 16, 0},         // declared length exceeds file size
+		{0xc4, 1, 0, 0xce, 1}, // truncated CRC
+		{0xc4, 1, 0, 0xc1},    // invalid CRC type
+	} {
+		buf := bytes.Clone(header)
+		buf = append(buf, invalid...)
+		if _, err := readXLMetaNoData(bytes.NewReader(buf), int64(len(buf))); !errors.Is(err, errFileCorrupt) {
+			t.Errorf("payload %x: %v, want metadata corruption", invalid, err)
+		}
+	}
+	for _, version := range [][4]byte{{}, {1, 0, 0xff, 0}, {2, 0, 0, 0}} {
+		buf := append(xlHeader[:], version[:]...)
+		buf = append(buf, 0)
+		_, err := readXLMetaNoData(bytes.NewReader(buf), int64(len(buf)))
+		if !errors.Is(err, errUnsupportedXLVersion) || errors.Is(err, errFileCorrupt) {
+			t.Errorf("version %x: %v, want unsupported XL version", version, err)
+		}
+	}
+	// Failure to read bytes that stat said existed is not a format error.
+	for _, failure := range []error{syscall.EIO, context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF, io.EOF} {
+		_, err := readXLMetaNoData(iotest.ErrReader(failure), 10)
+		if !errors.Is(err, failure) || errors.Is(err, errFileCorrupt) {
+			t.Errorf("initial read %v: %v", failure, err)
+		}
+	}
+	buf := bytes.Clone(header)
+	buf = append(buf, 0xc6, 0, 0, 0x20, 0)
+	buf = append(buf, make([]byte, metaDataReadDefault-len(buf))...)
+	r := io.MultiReader(bytes.NewReader(buf), iotest.ErrReader(syscall.EIO))
+	if _, err := readXLMetaNoData(r, 10000); !errors.Is(err, syscall.EIO) || errors.Is(err, errFileCorrupt) {
+		t.Errorf("second read: %v", err)
+	}
+}
 
 func TestReadXLMetaNoData(t *testing.T) {
 	f, err := os.Open("testdata/xl.meta-corrupt.gz")
@@ -189,6 +233,45 @@ func TestXLV2FormatData(t *testing.T) {
 	}
 }
 
+func TestXLV2InlineVersionKey(t *testing.T) {
+	const id = "756100c6-b393-4981-928a-d49bbc164741"
+	for _, tc := range []struct{ name, input, key string }{
+		{"canonical", id, id},
+		{"uppercase", strings.ToUpper(id), id},
+		{"compact", strings.ReplaceAll(id, "-", ""), id},
+		{"unversioned", "", nullVersionID},
+		{"null", nullVersionID, nullVersionID},
+		{"zero", emptyUUID, nullVersionID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var xl xlMetaV2
+			fi := newFileInfo("object", 2, 2)
+			fi.DataDir, fi.Erasure.Index, fi.ModTime = mustGetUUID(), 1, UTCNow()
+			fi.VersionID, fi.Data, fi.Size = tc.key, []byte("first"), 5
+			fi.SetInlineData()
+			fi.AddObjectPart(1, "", fi.Size, fi.Size, fi.ModTime, nil, nil)
+			if err := xl.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			fi.VersionID, fi.Data = tc.input, []byte("later")
+			if err := xl.AddVersion(fi); err != nil {
+				t.Fatal(err)
+			}
+			if len(xl.versions) != 1 || xl.data.entries() != 1 {
+				t.Fatalf("got %d versions and %d inline entries, want one of each", len(xl.versions), xl.data.entries())
+			}
+			buf, err := xl.AppendTo(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := getFileInfo(buf, "bucket", "object", tc.key, fileInfoOpts{Data: true})
+			if err != nil || normalizeVersionID(got.VersionID) != tc.key || !bytes.Equal(got.Data, fi.Data) {
+				t.Fatalf("read version %q: got %q, %q, %v", tc.key, got.VersionID, got.Data, err)
+			}
+		})
+	}
+}
+
 // TestUsesDataDir tests xlMetaV2.UsesDataDir
 func TestUsesDataDir(t *testing.T) {
 	vID := uuid.New()
@@ -256,6 +339,68 @@ func TestUsesDataDir(t *testing.T) {
 		if got := tc.xlmeta.UsesDataDir(); got != tc.uses {
 			t.Fatalf("Test %d: Expected %v but got %v for %v", i+1, tc.uses, got, tc.xlmeta)
 		}
+	}
+}
+
+func TestXLMetaLegacyDataDir(t *testing.T) {
+	for _, dir := range []string{"", legacyDataDir, mustGetUUID()} {
+		m := newTestXLMetaV1()
+		m.DataDir = dir
+		var xl xlMetaV2
+		if err := xl.AddLegacy(&m); err != nil {
+			t.Fatalf("add directory %q: %v", dir, err)
+		}
+		fi, err := m.ToFileInfo("bucket", "object")
+		if err != nil || !fi.XLV1 || fi.DataDir != dir {
+			t.Fatalf("read directory %q: got %q, XLV1=%v, err=%v", dir, fi.DataDir, fi.XLV1, err)
+		}
+		removed, err := xl.DeleteVersion(fi)
+		if err != nil || removed == nil || removed.Type != LegacyType || removed.getDataDir() != dir || len(xl.versions) != 0 {
+			t.Fatalf("delete directory %q: removed=%+v, remaining=%d, err=%v", dir, removed, len(xl.versions), err)
+		}
+	}
+
+	for _, dir := range []string{".", ".."} {
+		m := newTestXLMetaV1()
+		m.DataDir = dir
+		if _, err := m.ToFileInfo("bucket", "object"); !errors.Is(err, errFileCorrupt) {
+			t.Errorf("read directory %q: got %v, want errFileCorrupt", dir, err)
+		}
+		var xl xlMetaV2
+		if err := xl.AddLegacy(&m); !errors.Is(err, errFileCorrupt) || len(xl.versions) != 0 {
+			t.Errorf("add directory %q: versions=%d, err=%v", dir, len(xl.versions), err)
+		}
+	}
+}
+
+func TestDeleteVersionValidatesLegacyEntry(t *testing.T) {
+	m := newTestXLMetaV1()
+	m.DataDir = "."
+	for _, tc := range []struct {
+		name string
+		body xlMetaV2Version
+	}{
+		{"invalid legacy", xlMetaV2Version{Type: LegacyType, ObjectV1: &m}},
+		{"different type", xlMetaV2Version{Type: DeleteType, DeleteMarker: &xlMetaV2DeleteMarker{ModTime: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := tc.body.MarshalMsg(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			header := xlMetaV2VersionHeader{Type: LegacyType}
+			xl := xlMetaV2{
+				metaV:    xlMetaVersion,
+				versions: []xlMetaV2ShallowVersion{{header: header, meta: bytes.Clone(raw)}},
+			}
+			removed, err := xl.DeleteVersion(FileInfo{VersionID: nullVersionID, Deleted: true, ModTime: UTCNow()})
+			if !errors.Is(err, errFileCorrupt) || removed != nil {
+				t.Fatalf("got (%+v, %v), want (nil, errFileCorrupt)", removed, err)
+			}
+			if len(xl.versions) != 1 || xl.versions[0].header != header || !bytes.Equal(xl.versions[0].meta, raw) {
+				t.Fatal("legacy entry changed on error")
+			}
+		})
 	}
 }
 
@@ -396,8 +541,9 @@ func TestDeleteVersionWithSharedDataDir(t *testing.T) {
 	count := len(testCases)
 	for i := 4; i < len(testCases); i++ {
 		tc := testCases[i]
-		dataDir, err := xl.DeleteVersion(fileInfos[i])
+		removed, err := xl.DeleteVersion(fileInfos[i])
 		failOnErr(count+1, err)
+		dataDir := removed.getDataDir()
 		if dataDir != tc.expectedDataDir {
 			t.Fatalf("Expected %s but got %s", tc.expectedDataDir, dataDir)
 		}

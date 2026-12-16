@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -34,6 +35,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	objectlock "github.com/minio/minio/internal/bucket/object/lock"
 	"github.com/minio/minio/internal/bucket/replication"
+	"github.com/minio/minio/internal/bucket/versioning"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -59,7 +61,6 @@ var replicationConfigTests = []struct {
 	info         ObjectInfo
 	name         string
 	rcfg         replicationConfig
-	dsc          ReplicateDecision
 	tgtStatuses  map[string]replication.StatusType
 	expectedSync bool
 }{
@@ -96,8 +97,46 @@ var replicationConfigTests = []struct {
 func TestReplicationResync(t *testing.T) {
 	ctx := t.Context()
 	for i, test := range replicationConfigTests {
-		if sync := test.rcfg.Resync(ctx, test.info, test.dsc, test.tgtStatuses); sync.mustResync() != test.expectedSync {
+		if sync := test.rcfg.Resync(ctx, test.info, test.tgtStatuses); sync.mustResync() != test.expectedSync {
 			t.Errorf("Test%d (%s): Resync  got %t , want %t", i+1, test.name, sync.mustResync(), test.expectedSync)
+		}
+	}
+}
+
+func TestDeleteMarkerResyncVersioning(t *testing.T) {
+	_, opts := setupResyncCancelTest(t, &resyncCancelObjectLayer{})
+	meta, err := globalBucketMetadataSys.Get(opts.bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := versioning.Versioning{
+		Status:           versioning.Enabled,
+		ExcludedPrefixes: []versioning.ExcludedPrefix{{Prefix: "cache/"}},
+		ExcludeFolders:   true,
+	}
+	rcfg := ilmTestReplicationConfig(t, opts.bucket)
+	for _, tc := range []struct {
+		key    string
+		config versioning.Versioning
+		purge  VersionPurgeStatusType
+		want   bool
+	}{
+		{key: "docs/item", config: enabled, want: true},
+		{key: "cache/item", config: enabled},
+		{key: "docs/", config: enabled},
+		{key: "docs/old", config: enabled, purge: replication.VersionPurgePending, want: true},
+		{key: "cache/old", config: enabled, purge: replication.VersionPurgePending},
+		{key: "suspended", config: versioning.Versioning{Status: versioning.Suspended}},
+	} {
+		meta.versioningConfig = &tc.config
+		globalBucketMetadataSys.Set(opts.bucket, meta)
+		oi := ObjectInfo{
+			Bucket: opts.bucket, Name: tc.key, VersionID: mustGetUUID(), DeleteMarker: true,
+			ModTime: UTCNow(), VersionPurgeStatus: tc.purge,
+		}
+		roi := getHealReplicateObjectInfo(oi, rcfg)
+		if got := objectNeedsResyncForARN(roi, opts.arn); got != tc.want {
+			t.Errorf("%s: marker resync = %t, want %t", tc.key, got, tc.want)
 		}
 	}
 }
@@ -738,6 +777,105 @@ func newMatchingReplicationPair() (ObjectInfo, minio.ObjectInfo) {
 	return src, tgt
 }
 
+func TestReplicationOmitsSnowballExtractMetadata(t *testing.T) {
+	const keep = "X-Amz-Meta-Snowball-Auto-Extract-Note"
+	for _, key := range []string{
+		xhttp.AmzSnowballExtract,
+		strings.ToLower(xhttp.AmzSnowballExtract),
+		"Snowball-Auto-Extract",
+		"sNoWbAlL-aUtO-eXtRaCt",
+	} {
+		t.Run(key, func(t *testing.T) {
+			src, dst := newMatchingReplicationPair()
+			src.UserDefined[key] = "true"
+			src.UserDefined[keep] = "archive"
+			opts, _, err := putReplicationOpts(t.Context(), "", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(opts.UserMetadata, map[string]string{keep: "archive"}) {
+				t.Errorf("unexpected PUT metadata: %v", opts.UserMetadata)
+			}
+			if hdr := opts.Header(); hdr.Values(xhttp.AmzSnowballExtract) != nil || hdr.Get(keep) != "archive" {
+				t.Errorf("unexpected PUT headers: %v", hdr)
+			}
+			batch, _, err := batchReplicationOpts(t.Context(), "", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(batch.UserMetadata, opts.UserMetadata) {
+				t.Errorf("batch metadata = %v, want %v", batch.UserMetadata, opts.UserMetadata)
+			}
+			meta := getCopyObjMetadata(src, "")
+			if _, ok := meta[key]; ok || meta[keep] != "archive" {
+				t.Errorf("unexpected COPY metadata: %v", meta)
+			}
+			if src.UserDefined[key] != "true" {
+				t.Error("replication modified source metadata")
+			}
+
+			dst.Metadata.Set(keep, "archive")
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateNone {
+				t.Errorf("matching metadata: got %s, want %s", got, replicateNone)
+			}
+			dst.Metadata.Set(xhttp.AmzSnowballExtract, "false")
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateNone {
+				t.Errorf("legacy replica: got %s, want %s", got, replicateNone)
+			}
+			dst.Metadata.Del(keep)
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateMetadata {
+				t.Errorf("missing user metadata: got %s, want %s", got, replicateMetadata)
+			}
+		})
+	}
+}
+
+func TestReplicationObjectTags(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		raw        string
+		wantTags   map[string]string
+		wantHeader bool
+	}{
+		{"empty", "", nil, true},
+		{"encoded", "stage=in%20review", map[string]string{"stage": "in review"}, true},
+		{"duplicate", "stage=one&stage=two", nil, false},
+		{"overlong", "stage=" + strings.Repeat("a", 257), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := newMatchingReplicationPair()
+			src.UserTags = tc.raw
+			src.UserDefined["x-amz-tagging"] = "stage=old"
+			opts, _, err := putReplicationOpts(t.Context(), "", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(opts.UserTags, tc.wantTags) {
+				t.Errorf("PUT tags = %v, want %v", opts.UserTags, tc.wantTags)
+			}
+			if _, ok := caseInsensitiveMap(opts.UserMetadata).Lookup(xhttp.AmzObjectTagging); ok {
+				t.Error("PUT retained a duplicate tagging header in user metadata")
+			}
+			meta := getCopyObjMetadata(src, "")
+			if got, ok := meta[xhttp.AmzObjectTagging]; ok != tc.wantHeader || (ok && got != tc.raw) {
+				t.Errorf("COPY tags = %q, present = %t, want original header present = %t", got, ok, tc.wantHeader)
+			}
+			if _, ok := meta["x-amz-tagging"]; ok || meta[xhttp.AmzTagDirective] != replaceDirective {
+				t.Errorf("unexpected COPY metadata: %v", meta)
+			}
+
+			dst.UserTags, dst.UserTagCount = tc.wantTags, len(tc.wantTags)
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateNone {
+				t.Errorf("matching tags: got %s, want %s", got, replicateNone)
+			}
+			dst.UserTags, dst.UserTagCount = minio.URLMap{"stage": "old"}, 1
+			if got := getReplicationAction(src, dst, replication.HealReplicationType); got != replicateMetadata {
+				t.Errorf("different tags: got %s, want %s", got, replicateMetadata)
+			}
+		})
+	}
+}
+
 // TestGetReplicationActionEmptyObjectLockValues covers the comparison of object lock entries
 // whose value is empty. Removing retention from a version stores the mode and retain-until-date
 // keys with empty values, while the target's HEAD response omits them entirely, so the two must
@@ -1094,4 +1232,98 @@ func TestReplicationActionForTargetTimestampOnlyRemoval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReplicationMRFObjectVersions(t *testing.T) {
+	runMarkerReplicationTest(t, func(f markerReplicationFixture) {
+		failed := f.target.arn + "=FAILED;"
+		put := func(name, versionID string, modTime time.Time) {
+			t.Helper()
+			_, err := f.obj.PutObject(f.ctx, f.bucket, name, mustGetPutObjReader(t, strings.NewReader("data"), 4, "", ""), ObjectOptions{
+				Versioned: true,
+				VersionID: versionID,
+				MTime:     modTime,
+				UserDefined: map[string]string{
+					ReservedMetadataPrefixLower + ReplicationStatus: failed,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		replay := func(name, key string) ReplicationWorkerOperation {
+			t.Helper()
+			f.pool.saveMRFEntries(f.ctx, map[string]MRFReplicateEntry{
+				key: {Bucket: f.bucket, Object: name, RetryCount: 2},
+			})
+			if err := f.pool.queueMRFHeal(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case op := <-f.pool.workers[0]:
+				if len(f.pool.workers[0]) != 0 {
+					t.Fatalf("extra MRF retry for %s version %q", name, key)
+				}
+				return op
+			case <-time.After(3 * time.Second):
+				t.Fatalf("no MRF retry for %s version %q", name, key)
+				return nil
+			}
+		}
+
+		const name = "history"
+		latestID := mustGetUUID()
+		now := UTCNow().Truncate(time.Second)
+		earlier := now.Add(-time.Hour)
+		put(name, nullVersionID, earlier)
+		put(name, latestID, now)
+
+		// Replay each entry after both versions exist. Only an empty key selects the latest.
+		for _, tc := range []struct {
+			key, wantID string
+			wantTime    time.Time
+		}{
+			{nullVersionID, nullVersionID, earlier},
+			{latestID, latestID, now},
+			{"", latestID, now},
+		} {
+			op := replay(name, tc.key)
+			got, ok := op.(ReplicateObjectInfo)
+			if !ok {
+				t.Fatalf("queued %T, want ReplicateObjectInfo", op)
+			}
+			if got.VersionID != tc.wantID || !got.ModTime.Equal(tc.wantTime) || got.RetryCount != 2 {
+				t.Fatalf("MRF key %q queued version %q at %v, retry %d, want %q at %v, retry 2",
+					tc.key, got.VersionID, got.ModTime, got.RetryCount, tc.wantID, tc.wantTime)
+			}
+		}
+
+		// A null marker created during suspension remains eligible for its own
+		// creation retry after versioning resumes and a new object is written.
+		const marked = "marker-history"
+		put(marked, mustGetUUID(), earlier.Add(-time.Hour))
+		_, err := f.obj.DeleteObject(f.ctx, f.bucket, marked, ObjectOptions{
+			VersionSuspended: true,
+			MTime:            earlier,
+			DeleteReplication: ReplicationState{
+				Targets:                   map[string]replication.StatusType{f.target.arn: replication.Failed},
+				ReplicationStatusInternal: failed,
+				ReplicationTimeStamp:      earlier,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(marked, mustGetUUID(), now)
+		op := replay(marked, nullVersionID)
+		got, ok := op.(DeletedObjectReplicationInfo)
+		if !ok {
+			t.Fatalf("queued %T, want DeletedObjectReplicationInfo", op)
+		}
+		if got.ObjectName != marked || !got.DeleteMarker || got.DeleteMarkerVersionID != nullVersionID ||
+			got.isVersionPurge() || !got.DeleteMarkerMTime.Equal(earlier) || got.RetryCount != 2 ||
+			got.DeleteMarkerReplicationStatus() != replication.Failed {
+			t.Fatalf("expected a failed null marker creation retry at %v, got %+v", earlier, got)
+		}
+	})
 }

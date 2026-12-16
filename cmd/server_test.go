@@ -29,8 +29,10 @@ import (
 	"hash/crc32"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -51,6 +53,7 @@ import (
 type TestSuiteCommon struct {
 	serverType string
 	testServer TestServer
+	stopServer func()
 	endPoint   string
 	accessKey  string
 	secretKey  string
@@ -164,6 +167,38 @@ func TestServerSuite(t *testing.T) {
 	}
 }
 
+func TestServerSuiteCleansUpOnEarlyReturn(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			suite := &TestSuiteCommon{serverType: "ErasureSD", signer: signerV4}
+			var addr string
+			var disks []string
+			t.Run("setup", func(t *testing.T) {
+				c := &check{t, suite.serverType}
+				suite.SetUpSuite(c)
+				if restart {
+					suite.RestartTestServer(c)
+				}
+				addr = suite.testServer.Server.Listener.Addr().String()
+				disks = suite.testServer.rawDiskPaths
+				// Return without TearDownSuite, as on a fatal assertion.
+			})
+			if addr == "" || len(disks) == 0 {
+				t.Fatal("test server did not start")
+			}
+			if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+				conn.Close()
+				t.Error("HTTP listener still accepts connections after suite cleanup")
+			}
+			for _, disk := range disks {
+				if _, err := os.Stat(disk); !os.IsNotExist(err) {
+					t.Errorf("test drive still present after suite cleanup: %s (stat error: %v)", disk, err)
+				}
+			}
+		})
+	}
+}
+
 // Setting up the test suite.
 // Starting the Test server with temporary backend.
 func (s *TestSuiteCommon) SetUpSuite(c *check) {
@@ -175,6 +210,13 @@ func (s *TestSuiteCommon) SetUpSuite(c *check) {
 	} else {
 		s.testServer = StartTestServer(c, s.serverType)
 	}
+
+	// A failed assertion can bypass explicit teardown while an HTTP handler
+	// still uses the current globals. Stop the active server (including any
+	// restart) before the next subtest replaces them. Some suites also tear
+	// down and set up again within one subtest.
+	s.stopServer = sync.OnceFunc(func() { s.testServer.Stop() })
+	c.Cleanup(s.stopServer)
 
 	s.client = s.testServer.Server.Client()
 	s.endPoint = s.testServer.Server.URL
@@ -204,7 +246,7 @@ func (s *TestSuiteCommon) RestartTestServer(c *check) {
 }
 
 func (s *TestSuiteCommon) TearDownSuite(c *check) {
-	s.testServer.Stop()
+	s.stopServer()
 }
 
 const (
@@ -2125,7 +2167,8 @@ func (s *TestSuiteCommon) TestListObjectsV2HadoopUAHandler(c *check) {
 	c.Assert(err, nil)
 	c.Assert(response.StatusCode, http.StatusOK)
 
-	for _, objectName := range []string{"pfx/a/1.txt", "pfx/b/2.txt", "pfx/", "pfx2/c/3.txt", "pfx2/d/3.txt", "pfx1/1.txt", "pfx2/", "pfx3/", "pfx4/"} {
+	// After deletion only d/ has a live child under pfx2/.
+	for _, objectName := range []string{"pfx/a/1.txt", "pfx/b/2.txt", "pfx/", "pfx2/c/3.txt", "pfx2/d/3.txt", "pfx2/d/live.txt", "pfx1/1.txt", "pfx2/", "pfx3/", "pfx4/"} {
 		buffer := bytes.NewReader([]byte(""))
 		request, err = newTestSignedRequest(http.MethodPut, getPutObjectURL(s.endPoint, bucketName, objectName),
 			int64(buffer.Len()), buffer, s.accessKey, s.secretKey, s.signer)
@@ -2165,47 +2208,30 @@ func (s *TestSuiteCommon) TestListObjectsV2HadoopUAHandler(c *check) {
 		{
 			getListObjectsV2URL(s.endPoint, bucketName, "pfx2/c", "2", "true", "", "/"),
 			[]string{
-				"<Prefix>pfx2/c</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>pfx2/c/</Prefix></CommonPrefixes>",
+				"<Prefix>pfx2/c</Prefix><KeyCount>0</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
 			},
 			"",
 		},
-
 		{
 			getListObjectsV2URL(s.endPoint, bucketName, "pfx2/c", "2", "true", "", "/"),
 			[]string{
-				"<Prefix>pfx2/c</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
-				"<CommonPrefixes><Prefix>pfx2/c/</Prefix>",
-			},
-			"Hadoop 3.3.2, aws-sdk-java/1.12.262 Linux/5.14.0-362.24.1.el9_3.x86_64 OpenJDK_64-Bit_Server_VM/11.0.22+7 java/11.0.22 scala/2.12.15 vendor/Eclipse_Adoptium cfg/retry-mode/legacy",
-		},
-		{
-			getListObjectsV2URL(s.endPoint, bucketName, "pfx2/c", "2", "true", "", "/"),
-			[]string{
-				"<Prefix>pfx2/c</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
-				"<CommonPrefixes><Prefix>pfx2/c/</Prefix></CommonPrefixes>",
+				"<Prefix>pfx2/c</Prefix><KeyCount>0</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
 			},
 			"Hadoop 3.3.2, aws-sdk-java/1.12.262 Linux/5.14.0-362.24.1.el9_3.x86_64 OpenJDK_64-Bit_Server_VM/11.0.22+7 java/11.0.22 scala/2.12.15 vendor/Eclipse_Adoptium cfg/retry-mode/legacy",
 		},
 		{
 			getListObjectsV2URL(s.endPoint, bucketName, "pfx2/", "2", "false", "", "/"),
 			[]string{
-				"<Prefix>pfx2/</Prefix><KeyCount>2</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
-				"<CommonPrefixes><Prefix>pfx2/c/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>pfx2/d/</Prefix></CommonPrefixes>",
-			},
-			"Hadoop 3.3.2, aws-sdk-java/1.12.262 Linux/5.14.0-362.24.1.el9_3.x86_64 OpenJDK_64-Bit_Server_VM/11.0.22+7 java/11.0.22 scala/2.12.15 vendor/Eclipse_Adoptium cfg/retry-mode/legacy",
-		},
-		{
-			getListObjectsV2URL(s.endPoint, bucketName, "pfx2/", "2", "false", "", "/"),
-			[]string{
-				"<CommonPrefixes><Prefix>pfx2/c/</Prefix></CommonPrefixes>",
+				"<Prefix>pfx2/</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
+				"<CommonPrefixes><Prefix>pfx2/d/</Prefix></CommonPrefixes>",
 			},
 			"",
 		},
 		{
 			getListObjectsV2URL(s.endPoint, bucketName, "pfx2/", "2", "false", "", "/"),
 			[]string{
-				"<Prefix>pfx2/</Prefix><KeyCount>2</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
-				"<CommonPrefixes><Prefix>pfx2/c/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>pfx2/d/</Prefix></CommonPrefixes>",
+				"<Prefix>pfx2/</Prefix><KeyCount>1</KeyCount><MaxKeys>2</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>",
+				"<CommonPrefixes><Prefix>pfx2/d/</Prefix></CommonPrefixes>",
 			},
 			"Hadoop 3.3.2, aws-sdk-java/1.12.262 Linux/5.14.0-362.24.1.el9_3.x86_64 OpenJDK_64-Bit_Server_VM/11.0.22+7 java/11.0.22 scala/2.12.15 vendor/Eclipse_Adoptium cfg/retry-mode/legacy",
 		},

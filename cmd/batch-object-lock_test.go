@@ -161,6 +161,44 @@ func TestBatchExpireObjectLock(t *testing.T) {
 	})
 }
 
+// A submitter allowed to expire the latest version but not the older one
+// must get a job failure even when the older version would be skipped.
+func TestBatchExpireAuthorizesBeforeRefusal(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	enableBucketObjectLock(t, f.bucket)
+	cred, _ := batchContextUser(t, f, "expire-latest", batchAuthzFullAccess+`,
+{"Effect":"Deny","Action":["s3:DeleteObjectVersion"],"Resource":["arn:aws:s3:::batch-authz/*"],"Condition":{"StringEquals":{"s3:versionid":"`+batchPurgeDeniedVersion+`"}}}`)
+	for retain, jobYAML := range []func(string) string{f.purgeYAML, f.expireYAML} {
+		kinds := append([]string{"plain"}, batchLockKinds...)
+		if retain == 0 {
+			kinds = append(kinds, "tiered")
+		}
+		for _, kind := range kinds {
+			prefix := fmt.Sprintf("retain-%d/%s/", retain, kind)
+			key := prefix + "key"
+			latest := batchPutVersion(t, f.obj, f.bucket, key, nil)
+			f.putOlder(t, key, batchPurgeDeniedVersion, batchLockMeta(kind))
+			if kind == "tiered" {
+				f.transition(t, key, batchPurgeDeniedVersion)
+			}
+			rec, job := f.submit(t, cred, jobYAML(prefix))
+			if job == nil {
+				t.Fatalf("%s: submission status %d: %s", key, rec.Code, rec.Body.String())
+			}
+			f.run(t, job)
+			ri := f.jobInfo(t, job)
+			if ri.Complete || !ri.Failed || !strings.Contains(ri.FailureReason, batchPurgeDeniedVersion) ||
+				ri.KeysRefused != 0 || ri.VersionsSkippedLocked != 0 || ri.Objects != 0 {
+				t.Errorf("%s: complete=%v failed=%v reason=%q refused=%d skipped=%d removed=%d", key,
+					ri.Complete, ri.Failed, ri.FailureReason, ri.KeysRefused, ri.VersionsSkippedLocked, ri.Objects)
+			}
+			if !f.versionExists(t, key, batchPurgeDeniedVersion) || !f.versionExists(t, key, latest.VersionID) {
+				t.Errorf("%s: denied expiry must keep both versions", key)
+			}
+		}
+	}
+}
+
 type batchLockTransport func(*http.Request) (*http.Response, error)
 
 func (f batchLockTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
@@ -329,6 +367,10 @@ func TestBatchKeyRotationObjectLock(t *testing.T) {
 			GlobalKMS = kms.NewStub("batch-lock-key")
 			defer func() { GlobalKMS = oldKMS }()
 			sub := batchRootSubmitter(t)
+			batchAuthzPolicy(t.Context(), t, globalIAMSys, "rotate-read", fmt.Sprintf(
+				`{"Effect":"Allow","Action":["s3:GetObject","s3:GetObjectVersion"],"Resource":["arn:aws:s3:::%s/*"]}`, bucket))
+			reader, err := newBatchJobSubmitter(iamAdminUser(t.Context(), t, globalIAMSys, "rotate-reader", "rotate-read"))
+			mustIAM(t, err)
 			job := BatchJobKeyRotateV1{Bucket: bucket, Encryption: BatchJobKeyRotateEncryption{Type: sses3}}
 			for _, kind := range append([]string{"none"}, batchLockKinds...) {
 				key := "rotate/" + kind
@@ -345,6 +387,16 @@ func TestBatchKeyRotationObjectLock(t *testing.T) {
 				if err != nil || !crypto.S3.IsEncrypted(before.UserDefined) {
 					t.Fatalf("%s: %s: encrypted control: %v", instance, key, err)
 				}
+				// A reader needs write permission even when rotation would skip the version.
+				if err := job.KeyRotate(t.Context(), obj, before, reader); !isBatchJobAuthzError(err) || !strings.Contains(err.Error(), "s3:PutObject") {
+					t.Errorf("%s: %s: read-only rotation returned %v, want write denial", instance, key, err)
+				}
+				unchanged, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
+				mustIAM(t, err)
+				if !unchanged.ModTime.Equal(before.ModTime) || unchanged.UserDefined[crypto.MetaSealedKeyS3] != before.UserDefined[crypto.MetaSealedKeyS3] {
+					t.Errorf("%s: %s: denied rotation changed the version", instance, key)
+				}
+
 				err = job.KeyRotate(t.Context(), obj, before, sub)
 				after, gerr := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
 				if gerr != nil {
@@ -363,6 +415,88 @@ func TestBatchKeyRotationObjectLock(t *testing.T) {
 			}
 		},
 	})
+}
+
+func TestBatchReplicationRetentionOptions(t *testing.T) {
+	past := UTCNow().Add(-time.Hour).Truncate(time.Second)
+	for _, mode := range []string{"GOVERNANCE", "COMPLIANCE", "", "UNKNOWN"} {
+		oi := ObjectInfo{UserDefined: map[string]string{
+			objectLockModeKey: mode, objectLockRetainUntilKey: amztime.ISO8601Format(past),
+			objectLockLegalHoldKey: "OFF",
+		}}
+		opts, _, err := batchReplicationOpts(t.Context(), "", oi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if opts.LegalHold != "OFF" {
+			t.Errorf("mode %q: legal hold = %q, want OFF", mode, opts.LegalHold)
+		}
+		if mode == "GOVERNANCE" || mode == "COMPLIANCE" {
+			if opts.Mode != "" || !opts.RetainUntilDate.IsZero() {
+				t.Errorf("expired %q: got %q until %s", mode, opts.Mode, opts.RetainUntilDate)
+			}
+		} else if string(opts.Mode) != mode || !opts.RetainUntilDate.Equal(past) {
+			t.Errorf("changed unrecognized retention %q to %q until %s", mode, opts.Mode, opts.RetainUntilDate)
+		}
+	}
+}
+
+func TestBatchSnowballObjectLock(t *testing.T) {
+	f := newBatchAuthzFixture(t)
+	const dst = "lock-destination"
+	makeVersionedBucket(t, f.obj, dst)
+	enableBucketObjectLock(t, f.bucket)
+	enableBucketObjectLock(t, dst)
+
+	handler, err := configureServerHandler(globalEndpoints)
+	mustIAM(t, err)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	client, err := minio.New(srv.Listener.Addr().String(), &minio.Options{
+		Region: "us-east-1",
+		Creds:  credentials.NewStaticV4(globalActiveCred.AccessKey, globalActiveCred.SecretKey, ""),
+	})
+	mustIAM(t, err)
+
+	// Send a mixed archive directly so a per-object retry cannot mask an
+	// extraction error. An expired retention must leave the hold intact.
+	now := UTCNow().Truncate(time.Second)
+	until := amztime.ISO8601Format(now.Add(24 * time.Hour))
+	entries := []ObjectInfo{
+		batchPutVersion(t, f.obj, f.bucket, "retained", map[string]string{
+			objectLockModeKey: "COMPLIANCE", objectLockRetainUntilKey: until,
+		}),
+		batchPutVersion(t, f.obj, f.bucket, "held", map[string]string{
+			objectLockModeKey: "GOVERNANCE", objectLockRetainUntilKey: amztime.ISO8601Format(now.Add(-24 * time.Hour)),
+			objectLockLegalHoldKey: "ON",
+		}),
+		batchPutVersion(t, f.obj, f.bucket, "plain", nil),
+	}
+	job := BatchJobReplicateV1{
+		Source: BatchJobReplicateSource{Bucket: f.bucket, Snowball: BatchJobSnowball{
+			InMemory: ptr(true), Compress: ptr(false), SkipErrs: ptr(false),
+		}},
+		Target: BatchJobReplicateTarget{Bucket: dst},
+	}
+	if err := job.writeAsArchive(f.ctx, f.obj, client, entries, "", batchRootSubmitter(t)); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]objectLockState{
+		"retained": {mode: "COMPLIANCE", retainUntil: until},
+		"held":     {legalHold: "ON"},
+		"plain":    {},
+	}
+	for _, entry := range entries {
+		info, err := f.obj.GetObjectInfo(f.ctx, dst, entry.Name, ObjectOptions{VersionID: entry.VersionID})
+		if err != nil {
+			t.Fatalf("%s: %v", entry.Name, err)
+		}
+		got := storedObjectLockState(info.UserDefined)
+		w := want[entry.Name]
+		if got.mode != w.mode || got.retainUntil != w.retainUntil || got.legalHold != w.legalHold {
+			t.Errorf("%s: got %+v, want %+v", entry.Name, got, w)
+		}
+	}
 }
 
 // A push reads locked versions as any authorized read does, and a submitter
@@ -392,14 +526,14 @@ func TestBatchPushReads(t *testing.T) {
 			}
 			job := BatchJobReplicateV1{
 				Source: BatchJobReplicateSource{Type: BatchJobReplicateResourceMinIO, Bucket: bucket},
-				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceMinIO, Bucket: "remote-bucket"},
+				Target: BatchJobReplicateTarget{Type: BatchJobReplicateResourceS3, Bucket: "remote-bucket", Prefix: "export//daily"},
 			}
 			src := batchPutVersion(t, obj, bucket, "push/locked", batchLockMeta("COMPLIANCE"))
 			if err := job.ReplicateToTarget(t.Context(), obj, target, src, false, batchRootSubmitter(t)); err != nil {
 				t.Fatalf("%s: authorized push of a locked version: %v", instance, err)
 			}
-			if len(puts) != 1 {
-				t.Fatalf("%s: authorized push sent %d writes", instance, len(puts))
+			if len(puts) != 1 || puts[0] != "/remote-bucket/export//daily/push/locked" {
+				t.Fatalf("%s: remote PUT paths %q", instance, puts)
 			}
 
 			// A user that may list but not read.
@@ -475,5 +609,33 @@ func TestBatchProgressCursor(t *testing.T) {
 	p.finish()
 	if ri.Object != "c" || ri.VersionsSkippedLocked != 5 {
 		t.Fatalf("finished: cursor %q counts %d, want c 5", ri.Object, ri.VersionsSkippedLocked)
+	}
+}
+
+func TestBatchTargetKey(t *testing.T) {
+	for _, tc := range []struct{ prefix, source, target string }{
+		{"", "d//x", "d//x"},
+		{"p", "d//x", "p/d//x"},
+		{"p/", "d/x", "p/d/x"},
+		{"p//", "d/x", "p//d/x"},
+		{"p", "dir/", "p/dir/"},
+		{"p", "é/.hidden", "p/é/.hidden"},
+	} {
+		if got := batchTargetKey(tc.prefix, tc.source); got != tc.target {
+			t.Errorf("prefix %q, source %q: got %q, want %q", tc.prefix, tc.source, got, tc.target)
+		}
+	}
+	job := BatchJobReplicateV1{Target: BatchJobReplicateTarget{Bucket: "target-bucket", Prefix: "p"}}
+	for _, marker := range []bool{false, true} {
+		err := job.ReplicateFromSource(t.Context(), nil, nil, ObjectInfo{Name: "d//x", DeleteMarker: marker}, false, nil)
+		var invalid ObjectNameInvalid
+		if !errors.As(err, &invalid) || invalid.Object != "p/d//x" {
+			t.Fatalf("local target (marker=%v): %v", marker, err)
+		}
+	}
+	err := job.writeAsArchive(t.Context(), nil, nil, []ObjectInfo{{Name: "d//x"}}, "p", nil)
+	var invalid ObjectNameInvalid
+	if !errors.As(err, &invalid) || invalid.Object != "p/d//x" {
+		t.Fatalf("archive fallback: %v", err)
 	}
 }

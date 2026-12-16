@@ -97,7 +97,7 @@ type IAMSys struct {
 
 	sync.Mutex
 
-	iamRefreshInterval time.Duration
+	workers sync.WaitGroup
 
 	LDAPConfig   xldap.Config  // only valid if usersSysType is LDAPUsers
 	OpenIDConfig openid.Config // only valid if OpenID is configured
@@ -180,6 +180,9 @@ func (sys *IAMSys) LoadServiceAccount(ctx context.Context, accessKey string) err
 		return errServerNotInitialized
 	}
 
+	if accessKey == siteReplicatorSvcAcc {
+		defer globalSiteReplicatorCred.Set("")
+	}
 	return sys.store.UserNotificationHandler(ctx, accessKey, svcUser)
 }
 
@@ -232,11 +235,10 @@ func (sys *IAMSys) Load(ctx context.Context, firstTime bool) error {
 	atomic.StoreUint64(&sys.LastRefreshTimeUnixNano, uint64(loadStartTime.Add(loadDuration).UnixNano()))
 	atomic.AddUint64(&sys.TotalRefreshSuccesses, 1)
 
-	if !globalSiteReplicatorCred.IsValid() {
-		sa, _, err := sys.getServiceAccount(ctx, siteReplicatorSvcAcc)
-		if err == nil {
-			globalSiteReplicatorCred.Set(sa.Credentials.SecretKey)
-		}
+	// A full refresh also recovers from missed account notifications.
+	// The next signing operation loads the current value from storage.
+	if sys == globalIAMSys {
+		globalSiteReplicatorCred.Set("")
 	}
 
 	if firstTime {
@@ -254,16 +256,45 @@ func (sys *IAMSys) Load(ctx context.Context, firstTime bool) error {
 	return nil
 }
 
+// lookupAuthZPluginConfig returns false when IAM must retry initialization.
+// Only a successful lookup with no plugin URL selects the legacy OPA config.
+func lookupAuthZPluginConfig(ctx context.Context, s config.Config) (polplugin.Args, bool) {
+	cfg, err := polplugin.LookupConfig(s, GetDefaultConnSettings(), xhttp.DrainBody)
+	if err != nil {
+		iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin: %w", err), logger.WarningKind)
+		return polplugin.Args{}, false
+	}
+	if cfg.URL != nil {
+		return cfg, true
+	}
+
+	opaCfg, err := opa.LookupConfig(s[config.PolicyOPASubSys][config.Default], NewHTTPTransport(), xhttp.DrainBody)
+	if err != nil {
+		iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin from legacy OPA config: %w", err))
+		return polplugin.Args{}, false
+	}
+	return polplugin.Args{
+		URL:         opaCfg.URL,
+		AuthToken:   opaCfg.AuthToken,
+		Transport:   opaCfg.Transport,
+		CloseRespFn: opaCfg.CloseRespFn,
+	}, true
+}
+
 // Init - initializes config system by reading entries from config/iam
 func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client, iamRefreshInterval time.Duration) {
+	if sys.loadInitialConfig(ctx, objAPI, etcdClient) {
+		sys.workers.Go(func() { sys.periodicRoutines(ctx, iamRefreshInterval) })
+	}
+}
+
+// loadInitialConfig initializes the store and cache without starting workers.
+// Only the owner of the backing store should start the periodic refresh.
+func (sys *IAMSys) loadInitialConfig(ctx context.Context, objAPI ObjectLayer, etcdClient *etcd.Client) bool {
 	bootstrapTraceMsg("IAM initialization started")
 	globalServerConfigMu.RLock()
 	s := globalServerConfig
 	globalServerConfigMu.RUnlock()
-
-	sys.Lock()
-	sys.iamRefreshInterval = iamRefreshInterval
-	sys.Unlock()
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 
@@ -327,27 +358,9 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 		}
 
 		if !authZInit {
-			authZPluginCfg, err := polplugin.LookupConfig(s, GetDefaultConnSettings(), xhttp.DrainBody)
-			if err != nil {
-				iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin: %w", err), logger.WarningKind)
-			} else {
-				authZInit = true
-			}
-			if authZPluginCfg.URL == nil {
-				opaCfg, err := opa.LookupConfig(s[config.PolicyOPASubSys][config.Default],
-					NewHTTPTransport(), xhttp.DrainBody)
-				if err != nil {
-					iamLogIf(ctx, fmt.Errorf("Unable to initialize AuthZPlugin from legacy OPA config: %w", err))
-				} else {
-					authZPluginCfg.URL = opaCfg.URL
-					authZPluginCfg.AuthToken = opaCfg.AuthToken
-					authZPluginCfg.Transport = opaCfg.Transport
-					authZPluginCfg.CloseRespFn = opaCfg.CloseRespFn
-					authZInit = true
-				}
-			}
-			if authZInit {
+			if authZPluginCfg, ok := lookupAuthZPluginConfig(ctx, s); ok {
 				setGlobalAuthZPlugin(polplugin.New(authZPluginCfg))
+				authZInit = true
 			}
 		}
 
@@ -407,7 +420,7 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 				continue
 			}
 			iamLogIf(ctx, fmt.Errorf("IAM sub-system is partially initialized, unable to write the IAM format: %w", err), logger.WarningKind)
-			return
+			return false
 		}
 
 		break
@@ -433,10 +446,8 @@ func (sys *IAMSys) Init(ctx context.Context, objAPI ObjectLayer, etcdClient *etc
 		break
 	}
 
-	refreshInterval := sys.iamRefreshInterval
-	go sys.periodicRoutines(ctx, refreshInterval)
-
 	bootstrapTraceMsg("finishing IAM loading")
+	return true
 }
 
 const maxDurationSecondsForLog = 5
@@ -445,7 +456,7 @@ func (sys *IAMSys) periodicRoutines(ctx context.Context, baseInterval time.Durat
 	// Watch for IAM config changes for iamStorageWatcher.
 	watcher, isWatcher := sys.store.IAMStorageAPI.(iamStorageWatcher)
 	if isWatcher {
-		go func() {
+		sys.workers.Go(func() {
 			ch := watcher.watch(ctx, iamConfigPrefix)
 			for event := range ch {
 				if err := sys.loadWatchedEvent(ctx, event); err != nil {
@@ -453,7 +464,7 @@ func (sys *IAMSys) periodicRoutines(ctx context.Context, baseInterval time.Durat
 					iamLogIf(ctx, fmt.Errorf("Failure in loading watch event: %v", err), logger.WarningKind)
 				}
 			}
-		}()
+		})
 	}
 
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
@@ -559,7 +570,7 @@ func (sys *IAMSys) loadWatchedEvent(ctx context.Context, event iamWatchEvent) (e
 		err = sys.store.UserNotificationHandler(ctx, accessKey, stsUser)
 	case svcPrefix:
 		accessKey := path.Dir(strings.TrimPrefix(event.keyPath, iamConfigServiceAccountsPrefix))
-		err = sys.store.UserNotificationHandler(ctx, accessKey, svcUser)
+		err = sys.LoadServiceAccount(ctx, accessKey)
 	case groupsPrefix:
 		group := path.Dir(strings.TrimPrefix(event.keyPath, iamConfigGroupsPrefix))
 		err = sys.store.GroupNotificationHandler(ctx, group)
@@ -1090,6 +1101,7 @@ func (sys *IAMSys) notifyForServiceAccount(ctx context.Context, accessKey string
 }
 
 type newServiceAccountOpts struct {
+	issuer                      *auth.Credentials // Authenticated caller for admin requests, nil for internal creates.
 	sessionPolicy               *policy.Policy
 	accessKey                   string
 	secretKey                   string
@@ -1219,6 +1231,12 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 		}
 	}
 
+	// Recheck the caller after reading the parent's revocation boundary,
+	// before signing a new credential with that boundary.
+	if opts.issuer != nil && !sys.isCredentialCurrent(ctx, *opts.issuer) {
+		return auth.Credentials{}, time.Time{}, errAuthentication
+	}
+
 	var accessKey, secretKey string
 	if len(opts.accessKey) > 0 || len(opts.secretKey) > 0 {
 		accessKey, secretKey = opts.accessKey, opts.secretKey
@@ -1251,6 +1269,17 @@ func (sys *IAMSys) NewServiceAccount(ctx context.Context, parentUser string, gro
 			return auth.Credentials{}, time.Time{}, err
 		}
 		cred.Expiration = expirationInUTC
+	}
+
+	if opts.allowSiteReplicatorAccount && accessKey == siteReplicatorSvcAcc {
+		// When recovering a missing account on an enabled site, the normal
+		// pre-commit claim loader would try to read this very key from disk.
+		// Verify the token we just created without publishing the key early.
+		claims, err := auth.ExtractClaims(cred.SessionToken, cred.SecretKey)
+		if err != nil {
+			return auth.Credentials{}, time.Time{}, err
+		}
+		cred.Claims = claims.Map()
 	}
 
 	updatedAt, err := sys.store.AddServiceAccount(ctx, cred)
@@ -1509,6 +1538,12 @@ func (sys *IAMSys) DeleteServiceAccount(ctx context.Context, accessKey string, n
 		return nil
 	}
 
+	return sys.deleteStoredServiceAccount(ctx, accessKey, notifyPeers)
+}
+
+// deleteStoredServiceAccount commits the deletion and notifies sibling nodes.
+// Callers must first establish ownership of the service account.
+func (sys *IAMSys) deleteStoredServiceAccount(ctx context.Context, accessKey string, notifyPeers bool) error {
 	if err := sys.store.DeleteUser(ctx, accessKey, svcUser); err != nil {
 		return err
 	}
@@ -1577,7 +1612,7 @@ func (sys *IAMSys) SetUserSecretKey(ctx context.Context, accessKey string, secre
 // purgeExpiredCredentialsForExternalSSO - validates if local credentials are still valid
 // by checking remote IDP if the relevant users are still active and present.
 func (sys *IAMSys) purgeExpiredCredentialsForExternalSSO(ctx context.Context) {
-	parentUsersMap := sys.store.GetAllParentUsers()
+	parentUsersMap := sys.store.getOpenIDParentUsers()
 	var expiredUsers []string
 	for parentUser, puInfo := range parentUsersMap {
 		// There are multiple role ARNs for parent user only when there
@@ -1644,6 +1679,10 @@ func (sys *IAMSys) purgeExpiredCredentialsForLDAP(ctx context.Context) {
 
 // updateGroupMembershipsForLDAP - updates the list of groups associated with the credential.
 func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
+	sys.refreshLDAPGroups(ctx, sys.LDAPConfig.LookupGroupMemberships)
+}
+
+func (sys *IAMSys) refreshLDAPGroups(ctx context.Context, lookup func([]string, map[string]string) (map[string]set.StringSet, error)) {
 	// 1. Collect all LDAP users with active creds.
 	allCreds := sys.store.GetSTSAndServiceAccounts()
 	// List of unique LDAP (parent) user DNs that have active creds
@@ -1689,7 +1728,9 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 				if err != nil {
 					continue
 				}
-				jwtClaims, err = auth.ExtractClaims(cred.SessionToken, secretKey)
+				// Match authentication for STS sessions issued before
+				// site replication changed the signing key.
+				jwtClaims, err = getClaimsFromTokenWithSecret(cred.SessionToken, secretKey)
 			}
 			if err != nil {
 				// skip this cred - session token seems invalid
@@ -1717,7 +1758,7 @@ func (sys *IAMSys) updateGroupMembershipsForLDAP(ctx context.Context) {
 	}
 
 	// 2. Query LDAP server for groups of the LDAP users collected.
-	updatedGroups, err := sys.LDAPConfig.LookupGroupMemberships(parentUserActualDNList, actualDNToLDAPUsernameMap)
+	updatedGroups, err := lookup(parentUserActualDNList, actualDNToLDAPUsernameMap)
 	if err != nil {
 		// Log and return on error - perhaps it'll work the next time.
 		iamLogIf(GlobalContext, err)
@@ -1996,6 +2037,11 @@ func (sys *IAMSys) CheckKey(ctx context.Context, accessKey string) (u UserIdenti
 		return newUserIdentity(globalActiveCred), true, nil
 	}
 
+	// Cached identities must meet the same name requirements as stored ones.
+	if !isCanonicalIAMAccessKey(accessKey) {
+		return u, false, nil
+	}
+
 	loadUserCalled := false
 	select {
 	case <-sys.configLoaded:
@@ -2026,6 +2072,13 @@ func (sys *IAMSys) CheckKey(ctx context.Context, accessKey string) (u UserIdenti
 func (sys *IAMSys) GetUser(ctx context.Context, accessKey string) (u UserIdentity, ok bool) {
 	u, ok, _ = sys.CheckKey(ctx, accessKey)
 	return u, ok
+}
+
+// isCredentialCurrent checks that the credential used to sign the request
+// still matches the active credential for this access key.
+func (sys *IAMSys) isCredentialCurrent(ctx context.Context, cred auth.Credentials) bool {
+	u, ok := sys.GetUser(ctx, cred.AccessKey)
+	return ok && cred.Equal(u.Credentials)
 }
 
 // Notify all other MinIO peers to load group.
@@ -2333,6 +2386,30 @@ func (sys *IAMSys) PolicyDBGet(name string, groups ...string) ([]string, error) 
 	return sys.store.PolicyDBGet(name, groups...)
 }
 
+// policyConditionGroups reads the effective memberships of a local user
+// or parent from the same cache as policyDBGet. Virtual parents have no
+// regular user record and get their groups from their credentials.
+func (sys *IAMSys) policyConditionGroups(name string) []string {
+	if name == "" || name == globalActiveCred.AccessKey || !sys.Initialized() || sys.store.getUsersSysType() == LDAPUsersSysType {
+		return nil
+	}
+
+	cache := sys.store.rlock()
+	defer sys.store.runlock()
+	user, ok := cache.cachedRegularUser(name)
+	if !ok || user.Credentials.ParentUser != "" || !user.Credentials.IsValid() {
+		return nil
+	}
+	groups := cache.effectiveUserGroups(name)
+	// Disabling a group keeps its membership records for later reactivation.
+	groups = slices.DeleteFunc(groups, func(group string) bool {
+		return cache.iamGroupsMap[group].Status == statusDisabled
+	})
+	// Policy variables use the first value, so keep the order stable.
+	slices.Sort(groups)
+	return groups
+}
+
 const sessionPolicyNameExtracted = policy.SessionPolicyName + "-extracted"
 
 // Ready reports whether IAM has completed its first cache load.
@@ -2387,7 +2464,7 @@ func (sys *IAMSys) resolveMappedPolicyNames(cache *iamCache, loader iamMappingLo
 		if cache.userRevocation(name).Deleted {
 			return nil, errNoSuchPolicy
 		}
-		if parent, ok := cache.iamUsersMap[name]; ok {
+		if parent, ok := cache.cachedRegularUser(name); ok {
 			if !parent.Credentials.IsValid() || parent.Credentials.ParentUser != "" {
 				return nil, errNoSuchPolicy
 			}

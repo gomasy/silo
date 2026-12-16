@@ -18,10 +18,15 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/minio/madmin-go/v3"
 	xhttp "github.com/minio/minio/internal/http"
 )
 
@@ -52,8 +57,7 @@ func TestHTTPStatsCounterSnapshots(t *testing.T) {
 	}
 }
 
-// Test redactLDAPPwd()
-func TestRedactLDAPPwd(t *testing.T) {
+func TestRedactTraceQuery(t *testing.T) {
 	testCases := []struct {
 		query         string
 		expectedQuery string
@@ -75,12 +79,108 @@ func TestRedactLDAPPwd(t *testing.T) {
 			"?x=y&a=b",
 			"?x=y&a=b",
 		},
+		{
+			"Token=first&WebIdentityToken=second&WebIdentityAccessToken=third&Token=",
+			"Token=*REDACTED*&WebIdentityToken=*REDACTED*&WebIdentityAccessToken=*REDACTED*&Token=*REDACTED*",
+		},
+		{
+			"X-Amz-Signature=a&Signature=b%3D&x-amz-security-token=c",
+			"X-Amz-Signature=*REDACTED*&Signature=*REDACTED*&x-amz-security-token=*REDACTED*",
+		},
+		{
+			"prefix=a+b%2Fc&flag&&LDAP%50assword=one&ldappassword=two&continuation-token=x%20y&",
+			"prefix=a+b%2Fc&flag&&LDAP%50assword=*REDACTED*&ldappassword=*REDACTED*&continuation-token=x%20y&",
+		},
+		{
+			"foo=Token=example&%zz=raw&%54oken=one=two&Token",
+			"foo=Token=example&%zz=raw&%54oken=*REDACTED*&Token",
+		},
+		{
+			"prefix=a%3Bb;LDAPPassword=example&Version=2011-06-15",
+			"prefix=a%3Bb;LDAPPassword=*REDACTED*&Version=2011-06-15",
+		},
+		{
+			";Token=one;;%54oken=two&flag;prefix=a%26b;Signature=three;",
+			";Token=*REDACTED*&flag;prefix=a%26b;Signature=*REDACTED*",
+		},
+		{
+			"LDAPPassword=first;second&Version=2011-06-15&Token=first%3Bsecond",
+			"LDAPPassword=*REDACTED*&Version=2011-06-15&Token=*REDACTED*",
+		},
+		{
+			"prefix=a%3Bb;flag&%54oken=one;two=three&flag=&partNumber=1",
+			"prefix=a%3Bb;flag&%54oken=*REDACTED*&flag=&partNumber=1",
+		},
 	}
 	for i, test := range testCases {
-		gotQuery := redactLDAPPwd(test.query)
+		gotQuery := redactTraceQuery(test.query)
 		if gotQuery != test.expectedQuery {
 			t.Fatalf("test %d: expected %s got %s", i+1, test.expectedQuery, gotQuery)
 		}
+	}
+}
+
+func recordHTTPTrace(t *testing.T, req *http.Request, handler http.Handler) (*httptest.ResponseRecorder, *madmin.TraceHTTPStats) {
+	t.Helper()
+	path := req.URL.Path
+	traces := make(chan madmin.TraceInfo, 1)
+	done := make(chan struct{})
+	defer close(done)
+	if err := globalTrace.Subscribe(madmin.TraceInternal, traces, done, func(tr madmin.TraceInfo) bool {
+		return tr.Path == path
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	httpTracerMiddleware(handler).ServeHTTP(rec, req)
+	select {
+	case tr := <-traces:
+		return rec, tr.HTTP
+	default:
+		t.Fatal("request trace was not published")
+		return nil, nil
+	}
+}
+
+func TestHTTPTracerRequestHeaders(t *testing.T) {
+	const query = "prefix=a%2Fb&X-Amz-Signature=example"
+	req := httptest.NewRequest(http.MethodGet, "/trace-headers?"+query, nil)
+	req.Header[xhttp.Authorization] = []string{"Bearer first", "AWS4-HMAC-SHA256 example", "bEaReR second", "AWS example", "Other example"}
+	sensitive := []string{
+		xhttp.AmzSecurityToken, xhttp.AmzServerSideEncryptionCustomerKey,
+		xhttp.AmzServerSideEncryptionCopyCustomerKey, "Cookie", "cookie",
+	}
+	for _, key := range sensitive {
+		req.Header[key] = []string{"first", "second"}
+	}
+	req.Header.Set("X-Test", "unchanged")
+	original := req.Header.Clone()
+	_, trace := recordHTTPTrace(t, req, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !reflect.DeepEqual(r.Header, original) || r.URL.RawQuery != query {
+			t.Error("handler did not receive the original request")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	headers := trace.ReqInfo.Headers
+	want := []string{"Bearer **REDACTED**", "AWS4-HMAC-SHA256 **REDACTED**", "Bearer **REDACTED**", "AWS **REDACTED**", "**REDACTED**"}
+	if got := headers.Values(xhttp.Authorization); !slices.Equal(got, want) {
+		t.Errorf("traced authorization = %q, want %q", got, want)
+	}
+	for _, key := range sensitive {
+		if !slices.Equal(headers[key], []string{"**REDACTED**", "**REDACTED**"}) {
+			t.Errorf("expected two redacted values for %s", key)
+		}
+	}
+	if headers.Get("X-Test") != "unchanged" {
+		t.Error("trace changed an unrelated header")
+	}
+	if trace.ReqInfo.RawQuery != "prefix=a%2Fb&X-Amz-Signature=*REDACTED*" {
+		t.Error("unexpected traced query")
+	}
+	if !reflect.DeepEqual(req.Header, original) || req.URL.RawQuery != query {
+		t.Error("tracing modified the request")
 	}
 }
 

@@ -119,7 +119,7 @@ func (s *storageRESTServer) getStorage() StorageAPI {
 }
 
 func (s *storageRESTServer) writeErrorResponse(w http.ResponseWriter, err error) {
-	err = unwrapAll(err)
+	err = unwrapStorageError(err)
 	switch err {
 	case errDiskStale:
 		w.WriteHeader(http.StatusPreconditionFailed)
@@ -138,15 +138,15 @@ func (s *storageRESTServer) writeErrorResponse(w http.ResponseWriter, err error)
 // DefaultSkewTime - skew time is 15 minutes between minio peers.
 const DefaultSkewTime = 15 * time.Minute
 
-// validateStorageRequestToken will validate the token against the provided audience.
+// validateStorageRequestToken verifies an internode token.
 func validateStorageRequestToken(token string) error {
 	claims := xjwt.NewStandardClaims()
 	if err := xjwt.ParseWithStandardClaims(token, claims, []byte(globalActiveCred.SecretKey)); err != nil {
 		return errAuthentication
 	}
 
-	owner := claims.AccessKey == globalActiveCred.AccessKey || claims.Subject == globalActiveCred.AccessKey
-	if !owner {
+	// authenticateNode sets accessKey explicitly. Other token types can share the same subject.
+	if claims.AccessKey != globalActiveCred.AccessKey {
 		return errAuthentication
 	}
 
@@ -406,6 +406,13 @@ func (s *storageRESTServer) CreateFileHandler(w http.ResponseWriter, r *http.Req
 	done(s.getStorage().CreateFile(r.Context(), origvolume, volume, filePath, int64(fileSize), body))
 }
 
+func deleteRequestContext(opts DeleteOptions) (context.Context, context.CancelFunc) {
+	if opts.Timeout == 0 {
+		return context.Background(), func() {}
+	}
+	return context.WithTimeout(context.Background(), min(opts.Timeout, globalDriveConfig.GetMaxTimeout()))
+}
+
 // DeleteVersionHandler delete updated metadata.
 func (s *storageRESTServer) DeleteVersionHandler(p *DeleteVersionHandlerParams) (np grid.NoPayload, gerr *grid.RemoteErr) {
 	if !s.checkID(p.DiskID) {
@@ -415,7 +422,9 @@ func (s *storageRESTServer) DeleteVersionHandler(p *DeleteVersionHandlerParams) 
 	filePath := p.FilePath
 	forceDelMarker := p.ForceDelMarker
 
-	err := s.getStorage().DeleteVersion(context.Background(), volume, filePath, p.FI, forceDelMarker, p.Opts)
+	ctx, cancel := deleteRequestContext(p.Opts)
+	defer cancel()
+	err := s.getStorage().DeleteVersion(ctx, volume, filePath, p.FI, forceDelMarker, p.Opts)
 	return np, grid.NewRemoteErr(err)
 }
 
@@ -579,7 +588,12 @@ func (s *storageRESTServer) ReadXLHandlerWS(params *grid.MSS) (*RawFileInfo, *gr
 	if err != nil {
 		return nil, grid.NewRemoteErr(err)
 	}
-
+	// Older peers ignore this optional request and return the whole manifest.
+	// Mark the reply so the caller can tell it apart from XL2 and legacy JSON.
+	if params.Get(storageRESTManifestDigest) == "sha256" {
+		defer metaDataPoolPut(rf.Buf)
+		rf.Buf = append([]byte(manifestDigestPrefix), manifestDigest(rf.Buf)...)
+	}
 	return &rf, nil
 }
 
@@ -722,7 +736,9 @@ func (s *storageRESTServer) DeleteFileHandler(p *DeleteFileHandlerParams) (grid.
 	if !s.checkID(p.DiskID) {
 		return grid.NewNPErr(errDiskNotFound)
 	}
-	return grid.NewNPErr(s.getStorage().Delete(context.Background(), p.Volume, p.FilePath, p.Opts))
+	ctx, cancel := deleteRequestContext(p.Opts)
+	defer cancel()
+	return grid.NewNPErr(s.getStorage().Delete(ctx, p.Volume, p.FilePath, p.Opts))
 }
 
 // DeleteVersionsHandler - delete a set of a versions.

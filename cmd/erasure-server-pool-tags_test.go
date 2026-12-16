@@ -21,8 +21,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	xhttp "github.com/minio/minio/internal/http"
 )
@@ -113,6 +115,83 @@ func TestPoolsMetadataUpdatePreservesTags(t *testing.T) {
 				if got.UserDefined["unrelated-update"] != "preserved" || got.UserDefined["copy-local"] != fmt.Sprint(pool) {
 					t.Errorf("pool %d lost unrelated metadata: %v", pool, got.UserDefined)
 				}
+			}
+		})
+	}
+}
+
+func TestPoolsMetadataUpdateWriteSelection(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	const (
+		timestamp = ReservedMetadataPrefixLower + TaggingTimestamp
+		stamp     = "2026-09-09T09:30:00Z"
+	)
+	firstTime := time.Date(2026, 9, 9, 9, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name     string
+		opts     ObjectOptions
+		sameTime bool
+		wantBoth bool
+	}{
+		{name: "unversioned"},
+		{name: "explicit-null", opts: ObjectOptions{VersionID: nullVersionID, VersionSuspended: true}},
+		{name: "copied-null", sameTime: true, wantBoth: true},
+		{name: "same-uuid", opts: ObjectOptions{Versioned: true}, wantBoth: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Identical content can belong to separate writes of the same key.
+			opts := test.opts
+			first := putConsistencyObject(t, z, bucket, test.name, 0, "data", ObjectOptions{
+				Versioned: opts.Versioned, MTime: firstTime,
+				UserDefined: map[string]string{xhttp.AmzObjectTagging: "key=first", timestamp: stamp},
+			})
+			if opts.Versioned {
+				opts.VersionID = first.VersionID
+			}
+			opts.MTime = firstTime.Add(time.Hour)
+			if test.sameTime {
+				opts.MTime = firstTime
+			}
+			putConsistencyObject(t, z, bucket, test.name, 1, "data", ObjectOptions{
+				Versioned: opts.Versioned, VersionID: first.VersionID, MTime: opts.MTime,
+			})
+
+			wantTags, wantStamp := "", ""
+			if test.wantBoth {
+				wantTags, wantStamp = "key=first", stamp
+			}
+			opts.EvalMetadataFn = func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+				if current.UserTags != wantTags || current.UserDefined[timestamp] != wantStamp {
+					t.Errorf("callback tags=%q timestamp=%q; want %q %q", current.UserTags, current.UserDefined[timestamp], wantTags, wantStamp)
+				}
+				current.UserDefined["custom-update"] = "applied"
+				return ReplicateDecision{}, nil
+			}
+			checkUpdated := func(where string, got ObjectInfo) {
+				t.Helper()
+				if !got.ModTime.Equal(opts.MTime) || got.UserDefined["custom-update"] != "applied" ||
+					got.UserTags != wantTags || got.UserDefined[timestamp] != wantStamp {
+					t.Errorf("%s: mtime=%v tags=%q metadata=%v", where, got.ModTime, got.UserTags, got.UserDefined)
+				}
+			}
+			updated, err := z.PutObjectMetadata(t.Context(), bucket, test.name, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkUpdated("response", updated)
+			for i, pool := range z.serverPools {
+				got, err := pool.GetObjectInfo(t.Context(), bucket, test.name, ObjectOptions{VersionID: opts.VersionID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 && !test.wantBoth {
+					if !got.ModTime.Equal(firstTime) || got.UserDefined["custom-update"] != "" ||
+						got.UserTags != "key=first" || got.UserDefined[timestamp] != stamp {
+						t.Errorf("earlier write changed: mtime=%v tags=%q metadata=%v", got.ModTime, got.UserTags, got.UserDefined)
+					}
+					continue
+				}
+				checkUpdated(fmt.Sprintf("pool %d", i), got)
 			}
 		})
 	}
@@ -453,6 +532,178 @@ func TestPoolsMetadataUpdatePreservesAbsentTags(t *testing.T) {
 				// A previously non-empty key needs an explicit empty value to
 				// propagate deletion; an absent key should remain absent.
 				checkStored(pool, removal && pool == 1, "", wantStamp)
+			}
+		})
+	}
+}
+
+func TestPoolsMetadataNameValidation(t *testing.T) {
+	ctx := t.Context()
+	for _, count := range []int{1, 2} {
+		// Validation must finish before any pool is used.
+		z := &erasureServerPools{serverPools: make([]*erasureSets, count)}
+		for _, test := range []struct {
+			name, bucket, object string
+			want                 error
+		}{
+			{"short-bucket", "ab", "report", BucketNameInvalid{Bucket: "ab"}},
+			{"empty-key", "bucket", "", ObjectNameInvalid{Bucket: "bucket"}},
+			{"repeated-slash", "bucket", "reports//", ObjectNameInvalid{Bucket: "bucket", Object: "reports//"}},
+		} {
+			t.Run(fmt.Sprintf("pools=%d/%s", count, test.name), func(t *testing.T) {
+				if _, err := z.PutObjectMetadata(ctx, test.bucket, test.object, ObjectOptions{}); err != test.want {
+					t.Errorf("PutObjectMetadata: got %v, want %v", err, test.want)
+				}
+				if _, err := z.PutObjectTags(ctx, test.bucket, test.object, "key=value", ObjectOptions{}); err != test.want {
+					t.Errorf("PutObjectTags: got %v, want %v", err, test.want)
+				}
+				if _, err := z.DeleteObjectTags(ctx, test.bucket, test.object, ObjectOptions{}); err != test.want {
+					t.Errorf("DeleteObjectTags: got %v, want %v", err, test.want)
+				}
+				if got, err := z.GetObjectTags(ctx, test.bucket, test.object, ObjectOptions{}); err != test.want || got != nil {
+					t.Errorf("GetObjectTags: got (%v, %v), want (nil, %v)", got, err, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestPoolsMetadataDirectoryObject(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	for _, pools := range []*erasureServerPools{{serverPools: z.serverPools[:1]}, z} {
+		t.Run(fmt.Sprintf("pools=%d", len(pools.serverPools)), func(t *testing.T) {
+			ctx := t.Context()
+			object := fmt.Sprintf("reports-%d/", len(pools.serverPools))
+			original := putConsistencyObject(t, pools, bucket, encodeDirObject(object), 0, "", ObjectOptions{Versioned: true})
+			opts := ObjectOptions{VersionID: original.VersionID}
+			if _, err := pools.PutObjectTags(ctx, bucket, object, "key=value", opts); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pools.PutObjectMetadata(ctx, bucket, object, ObjectOptions{
+				VersionID: original.VersionID, MTime: original.ModTime,
+				EvalMetadataFn: func(current *ObjectInfo, _ error) (ReplicateDecision, error) {
+					current.UserDefined["custom-update"] = "applied"
+					return ReplicateDecision{}, nil
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := pools.GetObjectTags(ctx, bucket, object, opts)
+			if err != nil || got == nil || got.String() != "key=value" {
+				t.Fatalf("directory tags: got %v, err=%v", got, err)
+			}
+			if _, err := pools.DeleteObjectTags(ctx, bucket, object, opts); err != nil {
+				t.Fatal(err)
+			}
+			after, err := pools.GetObjectInfo(ctx, bucket, object, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.UserTags != "" || after.UserDefined["custom-update"] != "applied" || after.VersionID != original.VersionID {
+				t.Errorf("after tag deletion: tags=%q metadata=%v version=%q", after.UserTags, after.UserDefined, after.VersionID)
+			}
+		})
+	}
+}
+
+// putTagWriteCopies stores one version with tag revisions ordered by pool index.
+func putTagWriteCopies(t *testing.T, z *erasureServerPools, bucket, object string, tags ...string) []ObjectInfo {
+	t.Helper()
+	vid := mustGetUUID()
+	mtime := time.Date(2026, 9, 9, 9, 0, 0, 0, time.UTC)
+	copies := make([]ObjectInfo, len(z.serverPools))
+	for i := range z.serverPools {
+		stamp := mtime.Add(time.Duration(i+1) * time.Hour).Format(time.RFC3339Nano)
+		copies[i] = putConsistencyObject(t, z, bucket, object, i, "data", ObjectOptions{
+			Versioned: true, VersionID: vid, MTime: mtime,
+			UserDefined: map[string]string{xhttp.AmzObjectTagging: tags[i], r5TagStamp: stamp},
+		})
+	}
+	return copies
+}
+
+func TestTagWriteMetadataCheck(t *testing.T) {
+	z, bucket := consistencyPools(t)
+	for _, pools := range []*erasureServerPools{{serverPools: z.serverPools[:1]}, z} {
+		object := fmt.Sprintf("tags-%d", len(pools.serverPools))
+		t.Run(object, func(t *testing.T) {
+			ctx := t.Context()
+			copies := putTagWriteCopies(t, pools, bucket, object, "stage=draft", "stage=ready")
+			want := copies[len(copies)-1]
+			calls := 0
+			checkErr := errAuthentication
+			opts := ObjectOptions{
+				Versioned: true, UserDefined: map[string]string{r5TagStamp: "2026-09-09T12:00:00Z"},
+				EvalMetadataFn: func(current *ObjectInfo, err error) (ReplicateDecision, error) {
+					calls++
+					if err != nil || current.VersionID != want.VersionID || current.UserTags != want.UserTags ||
+						current.UserDefined[r5TagStamp] != want.UserDefined[r5TagStamp] {
+						t.Errorf("checked version=%q tags=%q timestamp=%q err=%v", current.VersionID, current.UserTags, current.UserDefined[r5TagStamp], err)
+					}
+					return ReplicateDecision{}, checkErr
+				},
+			}
+			if _, err := pools.DeleteObjectTags(ctx, bucket, object, opts); err != checkErr || calls != 1 {
+				t.Fatalf("delete: err=%v checks=%d", err, calls)
+			}
+			for i, pool := range pools.serverPools {
+				r5Stored(t, pool, bucket, object, want.VersionID, copies[i].UserTags, copies[i].UserDefined[r5TagStamp])
+			}
+
+			checkErr, calls = nil, 0
+			if _, err := pools.PutObjectTags(ctx, bucket, object, "stage=done", opts); err != nil || calls != 1 {
+				t.Fatalf("put: err=%v checks=%d", err, calls)
+			}
+			for _, pool := range pools.serverPools {
+				r5Stored(t, pool, bucket, object, want.VersionID, "stage=done", opts.UserDefined[r5TagStamp])
+			}
+		})
+	}
+}
+
+func TestAPIPoolsTaggingWritePolicy(t *testing.T) {
+	z, _ := consistencyPools(t)
+	defer r5Capacity(z)()
+	bucket, router, err := initAPIHandlerTest(t.Context(), z, nil, MakeBucketOptions{VersioningEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+		{"Effect":"Allow","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/*",
+		 "Condition":{"Null":{"s3:versionid":"true"},"StringEquals":{"s3:ExistingObjectTag/stage":"draft","s3:RequestObjectTag/stage":"ready"}}},
+		{"Effect":"Allow","Action":"s3:DeleteObjectVersionTagging","Resource":"arn:aws:s3:::%[1]s/*",
+		 "Condition":{"StringEquals":{"s3:ExistingObjectTag/stage":"draft"}}}
+	]}`, bucket))
+	for _, tc := range []struct {
+		method, stage string
+		status        int
+	}{
+		{http.MethodPut, "draft", http.StatusOK},
+		{http.MethodPut, "final", http.StatusForbidden},
+		{http.MethodDelete, "draft", http.StatusNoContent},
+		{http.MethodDelete, "final", http.StatusForbidden},
+	} {
+		object := tc.method + "-" + tc.stage
+		t.Run(object, func(t *testing.T) {
+			copies := putTagWriteCopies(t, z, bucket, object, "stage=draft", "stage="+tc.stage)
+			vid := copies[0].VersionID
+			path := "/" + bucket + "/" + object + "?tagging"
+			body := ""
+			if tc.method == http.MethodPut {
+				body = "<Tagging><TagSet><Tag><Key>stage</Key><Value>ready</Value></Tag></TagSet></Tagging>"
+			} else {
+				path += "&versionId=" + vid
+			}
+			w := r5Request(t, router, user, tc.method, path, body, nil)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d want %d: %s", w.Code, tc.status, w.Body.String())
+			}
+			if tc.status == http.StatusForbidden {
+				for i, pool := range z.serverPools {
+					r5Stored(t, pool, bucket, object, vid, copies[i].UserTags, copies[i].UserDefined[r5TagStamp])
+				}
+			} else if got := headerValuesFold(w.Header(), xhttp.AmzVersionID); len(got) != 1 || got[0] != vid {
+				t.Errorf("version=%q want %q", got, vid)
 			}
 		})
 	}

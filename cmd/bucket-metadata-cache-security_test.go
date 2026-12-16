@@ -20,26 +20,30 @@ package cmd
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/event"
 )
 
 type metadataCacheLoadBarrier struct {
 	ObjectLayer
-	key          string
-	read, resume chan struct{}
-	once         sync.Once
+	key    string
+	onRead func()
+	once   sync.Once
 }
 
 func (b *metadataCacheLoadBarrier) GetObjectNInfo(ctx context.Context, bucket, key string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (*GetObjectReader, error) {
 	r, err := b.ObjectLayer.GetObjectNInfo(ctx, bucket, key, rs, h, opts)
 	if bucket == minioMetaBucket && key == b.key {
-		b.once.Do(func() { close(b.read); <-b.resume })
+		b.once.Do(b.onRead)
 	}
 	return r, err
 }
@@ -57,11 +61,16 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 				t.Fatal(err)
 			}
 			globalBucketMetadataSys.Remove(bucket)
-			barrier := &metadataCacheLoadBarrier{ObjectLayer: obj, key: pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile), read: make(chan struct{}), resume: make(chan struct{})}
+			read, resume := make(chan struct{}), make(chan struct{})
+			barrier := &metadataCacheLoadBarrier{
+				ObjectLayer: obj,
+				key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+				onRead:      func() { close(read); <-resume },
+			}
 			previous := newObjectLayerFn()
 			setObjectLayer(barrier)
 			defer setObjectLayer(previous)
-			release := sync.OnceFunc(func() { close(barrier.resume) })
+			release := sync.OnceFunc(func() { close(resume) })
 			defer release()
 			type result struct {
 				meta     BucketMetadata
@@ -74,7 +83,7 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 				done <- result{meta, reloaded, err}
 			}()
 			select {
-			case <-barrier.read:
+			case <-read:
 			case <-time.After(10 * time.Second):
 				t.Fatal("metadata load did not reach disk")
 			}
@@ -91,6 +100,168 @@ func TestBucketMetadataLoadPreservesConcurrentPublication(t *testing.T) {
 			cached, err := globalBucketMetadataSys.Get(bucket)
 			if err != nil || cached.objectLockConfig == nil || cached.objectLockConfig.ObjectLockEnabled != "Enabled" {
 				t.Fatalf("cached lock lost: %+v %v", cached, err)
+			}
+		},
+	})
+}
+
+func TestBucketMetadataStartupLoad(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(obj ObjectLayer, backend, bucket string, _ http.Handler, _ auth.Credentials, t *testing.T) {
+			sys := NewBucketMetadataSys()
+			sys.objAPI = obj
+			sys.concurrentLoad(t.Context(), []string{bucket})
+			meta, err := sys.Get(bucket)
+			if err != nil || meta.Created.IsZero() {
+				t.Fatalf("%s: initial load: created=%v err=%v", backend, meta.Created, err)
+			}
+
+			// Start again with an empty cache. Publish a notification change
+			// while the startup worker is reading the original configuration.
+			sys.Reset()
+			target := event.TargetID{ID: "photos", Name: "webhook"}
+			arn := target.ToARN("us-west-2")
+			queue := event.Queue{ARN: arn}
+			queue.Events = []event.Name{event.ObjectCreatedPut}
+			meta.notificationConfig = &event.Config{QueueList: []event.Queue{queue}}
+			defer globalEventNotifier.RemoveNotification(bucket)
+
+			sys.objAPI = &metadataCacheLoadBarrier{
+				ObjectLayer: obj,
+				key:         pathJoin(bucketMetaPrefix, bucket, bucketMetadataFile),
+				onRead:      func() { sys.Set(bucket, meta) },
+			}
+			sys.concurrentLoad(t.Context(), []string{bucket})
+
+			got, err := sys.Get(bucket)
+			if err != nil || got.notificationConfig == nil || len(got.notificationConfig.QueueList) != 1 {
+				t.Fatalf("%s: missing published notification configuration: %+v err=%v", backend, got.notificationConfig, err)
+			}
+			if gotARN := got.notificationConfig.QueueList[0].ARN; gotARN != arn {
+				t.Errorf("%s: startup changed the published queue ARN from %v to %v", backend, arn, gotARN)
+			}
+			targets := globalEventNotifier.rulesForBucket(bucket).Match(event.ObjectCreatedPut, "image.jpg")
+			if _, ok := targets[target]; !ok {
+				t.Fatalf("%s: startup did not install the published target: %v", backend, targets)
+			}
+		},
+	})
+}
+
+// metadataCacheTestLayer models a bucket with no stored metadata files.
+type metadataCacheTestLayer struct {
+	ObjectLayer
+	reads     int
+	bucketErr error
+}
+
+func (l *metadataCacheTestLayer) GetObjectNInfo(context.Context, string, string, *HTTPRangeSpec, http.Header, ObjectOptions) (*GetObjectReader, error) {
+	l.reads++
+	return nil, errFileNotFound
+}
+
+func (l *metadataCacheTestLayer) GetBucketInfo(_ context.Context, bucket string, opts BucketOptions) (BucketInfo, error) {
+	if !opts.NoMetadata {
+		return BucketInfo{}, errInvalidArgument
+	}
+	return BucketInfo{Name: bucket}, l.bucketErr
+}
+
+func TestBucketMetadataCacheMiss(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bucket = "new-bucket"
+		layer := &metadataCacheTestLayer{bucketErr: BucketNotFound{Bucket: bucket}}
+		sys := NewBucketMetadataSys()
+
+		// A full miss cache must still make room for a new lookup.
+		for i := range maxBucketMetadataMisses {
+			sys.absent[strconv.Itoa(i)] = bucketMetadataMiss{expires: time.Now().Add(bucketMetadataMissTTL)}
+		}
+		checkDefaults := func() {
+			t.Helper()
+			meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+			if err != nil || reloaded || meta.Name != bucket || meta.versioningConfig == nil || !meta.Created.IsZero() {
+				t.Fatalf("expected defaults, got name=%q created=%v reloaded=%v err=%v", meta.Name, meta.Created, reloaded, err)
+			}
+			if _, err := sys.Get(bucket); !errors.Is(err, errConfigNotFound) || sys.Count() != 0 {
+				t.Fatalf("defaults became resident: count=%d err=%v", sys.Count(), err)
+			}
+		}
+		checkDefaults()
+		if len(sys.absent) > maxBucketMetadataMisses {
+			t.Fatalf("retained %d misses", len(sys.absent))
+		}
+		reads := layer.reads
+		checkDefaults()
+		if reads == 0 || layer.reads != reads {
+			t.Fatal("repeated lookup reread metadata before expiry")
+		}
+
+		// A bucket can exist on disk without a metadata file or a local publication.
+		layer.bucketErr = nil
+		time.Sleep(bucketMetadataMissTTL)
+		meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+		if err != nil || !reloaded || meta.Name != bucket || sys.Count() != 1 {
+			t.Fatalf("bucket not loaded after expiry: count=%d reloaded=%v err=%v", sys.Count(), reloaded, err)
+		}
+		if _, err := sys.Get(bucket); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestBucketMetadataCacheRetry(t *testing.T) {
+	const bucket = "existing-bucket"
+	layer := &metadataCacheTestLayer{bucketErr: context.DeadlineExceeded}
+	sys := NewBucketMetadataSys()
+	sys.initialized = true
+
+	meta, reloaded, err := sys.getConfig(t.Context(), layer, bucket)
+	if err != nil || reloaded || meta.Name != bucket {
+		t.Fatalf("unexpected result after transient bucket lookup error: reloaded=%v err=%v", reloaded, err)
+	}
+	if sys.Count() != 0 || len(sys.absent) != 0 {
+		t.Fatal("transient bucket lookup error was cached")
+	}
+	sys.Lock()
+	sys.noteLoadFailure(bucket)
+	sys.Unlock()
+	layer.bucketErr = BucketNotFound{Bucket: bucket}
+	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || reloaded {
+		t.Fatalf("unexpected result for failed load: reloaded=%v err=%v", reloaded, err)
+	}
+	if _, _, err := sys.GetResidentCorsConfig(bucket); !errors.Is(err, errBucketMetadataNotInitialized) {
+		t.Fatalf("lost load failure marker: %v", err)
+	}
+	layer.bucketErr = nil
+	if _, reloaded, err := sys.getConfig(t.Context(), layer, bucket); err != nil || !reloaded {
+		t.Fatalf("failed load was not retried: reloaded=%v err=%v", reloaded, err)
+	}
+}
+
+func TestBucketMetadataCachePublication(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t,
+		objAPITest: func(_ ObjectLayer, backend, bucket string, _ http.Handler, _ auth.Credentials, t *testing.T) {
+			sys := NewBucketMetadataSys()
+			meta, reloaded, err := sys.GetConfig(t.Context(), bucket)
+			if err != nil || !reloaded || meta.Created.IsZero() {
+				t.Fatalf("%s: stored metadata not loaded: reloaded=%v err=%v", backend, reloaded, err)
+			}
+			const name = "published-bucket"
+			if _, _, err := sys.GetConfig(t.Context(), name); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := sys.absent[name]; !ok {
+				t.Fatalf("%s: expected a cached miss", backend)
+			}
+			published := newBucketMetadata(name)
+			published.Created = meta.Created
+			sys.Set(name, published)
+			if got, reloaded, err := sys.GetConfig(t.Context(), name); err != nil || reloaded || !got.Created.Equal(published.Created) {
+				t.Fatalf("%s: publication not visible: created=%v reloaded=%v err=%v", backend, got.Created, reloaded, err)
 			}
 		},
 	})

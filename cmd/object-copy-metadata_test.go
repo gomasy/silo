@@ -21,14 +21,63 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/base64"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/minio/minio/internal/auth"
+	"github.com/minio/minio/internal/bucket/versioning"
+	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/minio/internal/hash"
 	xhttp "github.com/minio/minio/internal/http"
 )
+
+func TestAPICopyObjectRestoredSource(t *testing.T) {
+	r := newRestoreSafetyTest(t, 1, versioning.Enabled)
+	if err := initConfigSubsystem(t.Context(), r.z); err != nil {
+		t.Fatal(err)
+	}
+	oi, body := nativeRestoreSeed(t, r, 0, false, false)
+	opts := nativeRestoreOptions(r, oi.VersionID)
+	opts.Transition.restoreDate = UTCNow().Format(http.TimeFormat)
+	if err := r.z.RestoreTransitionedObject(t.Context(), r.bucket, r.object, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	const dst = "permanent-copy"
+	router := initTestAPIEndPoints(r.z, []string{"CopyObject"})
+	rec := copyChecksumRequest(t, router, globalActiveCred, r.bucket, r.object, dst, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("CopyObject returned %d: %s", rec.Code, rec.Body.String())
+	}
+	copied, err := r.z.GetObjectInfo(t.Context(), r.bucket, dst, ObjectOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range restoreFieldKeys {
+		if _, ok := copied.UserDefined[key]; ok {
+			t.Errorf("destination inherited %s", key)
+		}
+	}
+	if copied.TransitionedObject.Status != "" || copied.RestoreOngoing || !copied.RestoreExpires.IsZero() {
+		t.Error("expected an independent local copy")
+	}
+	if copied.UserDefined["x-amz-meta-preserve"] != "keep-me" {
+		t.Error("copy lost user metadata")
+	}
+	if got := readCopyChecksumObject(t, r.z, r.bucket, dst, ObjectOptions{}); !bytes.Equal(got, body) {
+		t.Error("copied contents differ")
+	}
+	source, err := r.z.GetObjectInfo(t.Context(), r.bucket, r.object, r.opts(oi.VersionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !source.RestoreExpires.After(UTCNow()) || source.UserDefined[xhttp.AmzRestoreExpiryDays] != "1" ||
+		source.UserDefined[xhttp.AmzRestoreRequestDate] != opts.Transition.restoreDate {
+		t.Error("source should retain its restore metadata")
+	}
+}
 
 func TestAPICopyObjectMetadataOnlyCompression(t *testing.T) {
 	defer DetectTestLeak(t)()
@@ -325,6 +374,98 @@ func testAPICopyObjectMetadataOnlyNullVersionCompressesRewrite(obj ObjectLayer, 
 	}
 	if got := readCopyChecksumObject(t, obj, bucketName, object, ObjectOptions{}); !bytes.Equal(got, data) {
 		t.Fatalf("%s: copied object body differs: got %d bytes, want %d", instanceType, len(got), len(data))
+	}
+}
+
+func TestAPICopyObjectExcludedPrefixPreservesNamedVersion(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"CopyObject", "PutObject"},
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true},
+		wrapDisk:          func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+			const key = "reports/summary"
+			data := []byte("quarterly summary")
+			// An existing checksum lets the copy skip checksum recomputation.
+			putCopyChecksumSource(t, router, creds, bucket, key, data, map[string]string{
+				xhttp.AmzChecksumCRC32: mustChecksum(t, hash.ChecksumCRC32, data),
+				xhttp.AmzObjectTagging: "stage=draft",
+			})
+			before := assertCopyChecksum(t, obj, bucket, key, hash.ChecksumCRC32, data, false, nil)
+			if normalizeVersionID(before.VersionID) == nullVersionID || before.UserTags != "stage=draft" {
+				t.Fatal("expected a tagged, named source version")
+			}
+
+			const config = `<VersioningConfiguration><Status>Enabled</Status><ExcludedPrefixes><Prefix>reports/</Prefix></ExcludedPrefixes></VersioningConfiguration>`
+			if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketVersioningConfig, []byte(config)); err != nil {
+				t.Fatal(err)
+			}
+			rec := copyChecksumRequest(t, router, creds, bucket, key, key, map[string]string{
+				xhttp.AmzTagDirective:  "REPLACE",
+				xhttp.AmzObjectTagging: "stage=ready",
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("CopyObject returned %d: %s", rec.Code, rec.Body.String())
+			}
+			latest := assertCopyChecksum(t, obj, bucket, key, hash.ChecksumCRC32, data, false, nil)
+			if normalizeVersionID(latest.VersionID) != nullVersionID || latest.UserTags != "stage=ready" {
+				t.Fatalf("latest version = %q, tags = %q, want null with replacement tags", latest.VersionID, latest.UserTags)
+			}
+
+			original, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if original.UserTags != before.UserTags || !original.ModTime.Equal(before.ModTime) {
+				t.Fatalf("named version changed: tags = %q, modtime = %v", original.UserTags, original.ModTime)
+			}
+			for _, id := range []string{before.VersionID, nullVersionID} {
+				if got := readCopyChecksumObject(t, obj, bucket, key, ObjectOptions{VersionID: id}); !bytes.Equal(got, data) {
+					t.Fatalf("unexpected content for version %q", id)
+				}
+			}
+		},
+	})
+}
+
+func TestPreserveCopyTransformMetadata(t *testing.T) {
+	multipart := map[string]string{
+		crypto.MetaMultipart:     "",
+		crypto.MetaIV:            "source-iv",
+		crypto.MetaAlgorithm:     "source-algorithm",
+		crypto.MetaSealedKeySSEC: "source-seal",
+	}
+	compressed := map[string]string{
+		ReservedMetadataPrefix + "compression": compressionAlgorithmV2,
+		ReservedMetadataPrefix + "actual-size": "8192",
+	}
+	for _, tc := range []struct {
+		name                string
+		source, replacement map[string]string
+	}{
+		{"plain", nil, multipart},
+		{"uncompressed", nil, compressed},
+		{"compressed", compressed, nil},
+		{"multipart SSE-C", multipart, nil},
+		{"single part SSE-C", map[string]string{
+			crypto.MetaIV:            "local-iv",
+			crypto.MetaAlgorithm:     "local-algorithm",
+			crypto.MetaSealedKeySSEC: "local-seal",
+		}, multipart},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := map[string]string{"X-Amz-Meta-Label": "old"}
+			maps.Copy(src, tc.source)
+			dst := map[string]string{"X-Amz-Meta-Label": "new", xhttp.AmzObjectTagging: "stage=ready"}
+			want := maps.Clone(dst)
+			maps.Copy(dst, tc.replacement)
+			maps.Copy(want, tc.source)
+
+			preserveCopyTransformMetadata(dst, src)
+			if !maps.Equal(dst, want) {
+				t.Fatalf("copy metadata = %v, want %v", dst, want)
+			}
+		})
 	}
 }
 

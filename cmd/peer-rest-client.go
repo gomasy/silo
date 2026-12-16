@@ -467,13 +467,13 @@ func (client *peerRESTClient) ReloadPoolMeta(ctx context.Context) error {
 	return err
 }
 
-func (client *peerRESTClient) DeleteUploadID(ctx context.Context, uploadID string) error {
+func (client *peerRESTClient) clearUploadIDs(ctx context.Context, key, value string) error {
 	conn := client.gridConn()
 	if conn == nil {
 		return nil
 	}
 	_, err := cleanupUploadIDCacheMetaRPC.Call(ctx, conn, grid.NewMSSWith(map[string]string{
-		peerRESTUploadID: uploadID,
+		key: value,
 	}))
 	return err
 }
@@ -535,7 +535,7 @@ func (client *peerRESTClient) doTrace(ctx context.Context, traceCh chan<- []byte
 	})
 }
 
-func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []byte, v url.Values) {
+func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []byte, v url.Values, subscribed func()) {
 	conn := client.gridConn()
 	if conn == nil {
 		return
@@ -545,6 +545,11 @@ func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []by
 		return
 	}
 	st.Results(func(b *grid.Bytes) error {
+		if string(*b) == peerListenHeartbeat {
+			b.Recycle()
+			subscribed()
+			return nil
+		}
 		select {
 		case listenCh <- *b:
 		default:
@@ -556,19 +561,34 @@ func (client *peerRESTClient) doListen(ctx context.Context, listenCh chan<- []by
 }
 
 // Listen - listen on peers.
-func (client *peerRESTClient) Listen(ctx context.Context, listenCh chan<- []byte, v url.Values) {
-	go func() {
-		for {
-			client.doListen(ctx, listenCh, v)
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				// There was error in the REST request, retry after sometime as probably the peer is down.
-				time.Sleep(5 * time.Second)
-			}
+func (client *peerRESTClient) Listen(ctx context.Context, listenCh chan<- []byte, v url.Values, ready chan<- struct{}, endStream context.CancelFunc) {
+	go listenOnPeer(ctx, ready, endStream, func(ack func()) {
+		client.doListen(ctx, listenCh, v, ack)
+	})
+}
+
+func listenOnPeer(ctx context.Context, ready chan<- struct{}, endStream context.CancelFunc, listen func(func())) {
+	// Each peer owns one buffered slot, including across reconnects.
+	subscribed := func() {
+		if ready != nil {
+			ready <- struct{}{}
+			ready = nil
 		}
-	}()
+	}
+	for {
+		listen(subscribed)
+		if endStream != nil && ready == nil {
+			// A disconnected peer cannot replay missed events. Ask the
+			// mirror to establish a new baseline on all peers.
+			endStream()
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // Trace - send http trace request to peer nodes
@@ -729,6 +749,9 @@ func (client *peerRESTClient) SpeedTest(ctx context.Context, opts speedTestOpts)
 	values.Set(peerRESTDuration, opts.duration.String())
 	values.Set(peerRESTStorageClass, opts.storageClass)
 	values.Set(peerRESTBucket, opts.bucketName)
+	if opts.runID != "" {
+		values.Set(peerRESTRunID, opts.runID)
+	}
 	values.Set(peerRESTEnableSha256, strconv.FormatBool(opts.enableSha256))
 	values.Set(peerRESTEnableMultipart, strconv.FormatBool(opts.enableMultipart))
 	values.Set(peerRESTAccessKey, opts.creds.AccessKey)

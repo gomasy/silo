@@ -26,6 +26,7 @@ var (
 	errIAMRevocationRetained = errors.New("IAM revocation recorded without deleting the record")
 	errIAMIdentityGone       = errors.New("IAM identity is absent or deleted in storage")
 	errIAMIdentityUnchanged  = errors.New("IAM identity edit changes nothing")
+	errIAMLocalCredential    = errors.New("site-local credentials cannot be replicated")
 )
 
 type iamUserRevocation struct {
@@ -38,6 +39,10 @@ type iamGroupRevocation struct {
 	retained     bool
 	requireEmpty bool
 }
+
+// iamImportParentKey carries the authorized parent for a service account
+// deletion during import. Check it under the same lock as the deletion.
+type iamImportParentKey struct{}
 
 type iamExpireIdentity struct{}
 
@@ -65,12 +70,13 @@ func (e *iamCommittedCleanupError) Unwrap() error { return e.err }
 // iamReplicationMeta consolidates the per-request IAM replication metadata
 // carried in context across site-replication handlers and revision storage.
 type iamReplicationMeta struct {
-	at            time.Time
-	hasTime       bool
-	boundary      time.Time
-	groupGrants   map[string]time.Time
-	hasGrants     bool
-	groupSnapshot bool
+	at             time.Time
+	hasTime        bool
+	boundary       time.Time
+	groupGrants    map[string]time.Time
+	hasGrants      bool
+	groupSnapshot  bool
+	peerCredential bool
 }
 
 type iamReplicationMetaKey struct{}
@@ -89,6 +95,14 @@ func withIAMReplicationMeta(ctx context.Context, fn func(*iamReplicationMeta)) c
 func withIAMReplicationTime(ctx context.Context, at time.Time) context.Context {
 	return withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
 		m.at, m.hasTime = at, true
+	})
+}
+
+// Local cleanup also uses replication timestamps. Only mark credential
+// mutations received from a peer for the stored owner check.
+func withPeerIAMCredential(ctx context.Context, at time.Time) context.Context {
+	return withIAMReplicationMeta(ctx, func(m *iamReplicationMeta) {
+		m.at, m.hasTime, m.peerCredential = at, true, true
 	})
 }
 
@@ -114,6 +128,9 @@ func iamGroupSnapshot(ctx context.Context) bool {
 }
 
 func iamReplicationError(err error) error {
+	if errors.Is(err, errIAMLocalCredential) {
+		return errSRInvalidRequest(err)
+	}
 	if errors.Is(err, errIAMStaleUpdate) {
 		return nil
 	}
@@ -145,12 +162,56 @@ func (r iamRevision) rejects(origin time.Time, deleting bool) bool {
 }
 
 func loadIAMRevision(ctx context.Context, store IAMStorageAPI, path string) (iamRevision, error) {
+	r, _, err := loadIAMRevisionWithPresence(ctx, store, path)
+	return r, err
+}
+
+// Older records can lack a timestamp or an embedded access key. Preserve
+// the result of the storage lookup when distinguishing a create from an edit.
+func loadIAMRevisionWithPresence(ctx context.Context, store IAMStorageAPI, path string) (iamRevision, bool, error) {
 	var r iamRevision
 	err := store.loadIAMConfig(ctx, &r, path)
 	if errors.Is(err, errConfigNotFound) {
-		err = nil
+		return r, false, nil
 	}
-	return r, err
+	return r, err == nil, err
+}
+
+// The three identity kinds share access keys in the IAM cache but have
+// separate records in storage. Check the other derived credentials too,
+// even when this node has not loaded them. Reuse the current path's read.
+func (r iamRevision) checkPeerCredential(ctx context.Context, store IAMStorageAPI, path string) error {
+	if !iamReplicationMetaOf(ctx).peerCredential {
+		return nil
+	}
+	var key string
+	for _, prefix := range []string{iamConfigUsersPrefix, iamConfigServiceAccountsPrefix, iamConfigSTSPrefix} {
+		if name, ok := strings.CutPrefix(path, prefix); ok {
+			key = strings.TrimSuffix(name, "/"+iamIdentityFile)
+			break
+		}
+	}
+	if key == "" {
+		return nil // A policy mapping, not an identity.
+	}
+	if isSiteLocalIAMKey(key) {
+		return errIAMLocalCredential
+	}
+	for _, kind := range []IAMUserType{svcUser, stsUser} {
+		other := getUserIdentityPath(key, kind)
+		stored := r
+		if other != path {
+			var err error
+			stored, err = loadIAMRevision(ctx, store, other)
+			if err != nil {
+				return err
+			}
+		}
+		if !stored.Deleted && isSiteLocalIAMKey(stored.Credentials.ParentUser) {
+			return errIAMLocalCredential
+		}
+	}
+	return nil
 }
 
 func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, deleting bool) error {
@@ -161,6 +222,10 @@ func (store *IAMStoreSys) checkIAMRevision(ctx context.Context, path string, del
 	return store.withIAMStorage(ctx, func(ctx context.Context) error {
 		r, err := loadIAMRevision(ctx, store.IAMStorageAPI, path)
 		if err != nil {
+			return err
+		}
+		// SetTempUser checks the token before saving its parent mapping.
+		if err := r.checkPeerCredential(ctx, store.IAMStorageAPI, path); err != nil {
 			return err
 		}
 		if r.rejects(at, deleting) {
@@ -286,8 +351,8 @@ func withIAMRevisionLock(ctx context.Context, store IAMStorageAPI, path string, 
 }
 
 func normalizeUserIdentity(u *UserIdentity, accessKey string) error {
-	if u.Credentials.AccessKey == "" {
-		u.Credentials.AccessKey = accessKey
+	if !u.bindAccessKey(accessKey) {
+		return errIAMIdentityGone
 	}
 	if u.Credentials.SessionToken != "" {
 		claims, err := extractJWTClaims(*u)
@@ -422,16 +487,48 @@ func prepareIAMGroupRevocation(ctx context.Context, store IAMStorageAPI, path st
 	return ctx, &op.GroupInfo, nil
 }
 
+// A live STS parent mapping reserves the name for an external identity.
+// Read storage because a peer may have added or removed the mapping.
+func checkRegularUserName(ctx context.Context, store IAMStorageAPI, name string) error {
+	path := getMappedPolicyPath(name, stsUser, false)
+	var mp MappedPolicy
+	if err := store.loadIAMConfig(ctx, &mp, path); err != nil {
+		if errors.Is(err, errConfigNotFound) {
+			return nil
+		}
+		return err
+	}
+	if store.revisionIndex().mappingAllowed(path, mp) {
+		return errIAMActionNotAllowed
+	}
+	return nil
+}
+
 // saveIAMRevision updates the caller's record with the persisted revision
 // under a cross-node revision lock before it is cached.
 func saveIAMRevision(ctx context.Context, store IAMStorageAPI, path string, item any, opts ...options) error {
 	return withIAMRevisionLock(ctx, store, path, func(ctx context.Context) error {
-		previous, err := loadIAMRevision(ctx, store, path)
+		previous, exists, err := loadIAMRevisionWithPresence(ctx, store, path)
 		if err != nil {
+			return err
+		}
+		// Check the live owner under the same lock as the snapshot, edit
+		// or deletion. A sibling may have recreated the key for root since
+		// this node last refreshed its cache.
+		if err := previous.checkPeerCredential(ctx, store, path); err != nil {
 			return err
 		}
 		retained := false
 		switch op := item.(type) {
+		case *UserIdentity:
+			// The originating site decides whether the name is available.
+			// Peers may receive the user and mapping revisions out of order.
+			create := !op.Deleted && (!exists || previous.Deleted)
+			if create && strings.HasPrefix(path, iamConfigUsersPrefix) && !iamReplicationMetaOf(ctx).peerCredential {
+				if err := checkRegularUserName(ctx, store, op.Credentials.AccessKey); err != nil {
+					return err
+				}
+			}
 		case *iamIdentityCreate:
 			if item, err = prepareIAMIdentityCreate(ctx, store, path, op); err != nil {
 				return err
@@ -483,7 +580,7 @@ func commitIAMRevisionLocked(ctx context.Context, store IAMStorageAPI, path stri
 			if err := store.loadIAMConfig(ctx, &group, path); err != nil && !errors.Is(err, errConfigNotFound) {
 				return err
 			}
-			mergeIAMGroupMutation(ctx, group, gi)
+			ctx = mergeIAMGroupMutation(ctx, group, gi)
 		}
 		if previous.RevokedBefore.After(*boundary) {
 			*boundary = previous.RevokedBefore
@@ -530,6 +627,9 @@ func commitIAMRevisionLocked(ctx context.Context, store IAMStorageAPI, path stri
 	switch v := item.(type) {
 	case *UserIdentity:
 		if deleted {
+			if parent, ok := ctx.Value(iamImportParentKey{}).(string); ok && parent != previous.Credentials.ParentUser {
+				return errIAMActionNotAllowed
+			}
 			v.Credentials = auth.Credentials{ParentUser: previous.Credentials.ParentUser}
 			v.RevokedBefore = *at
 			if isSTS {

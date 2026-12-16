@@ -19,6 +19,7 @@ package sql
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/alecthomas/participle"
@@ -391,5 +392,62 @@ func TestParseSelectStatement(t *testing.T) {
 	}
 	if exp.selectAST.Expression.Expressions[2].As != "mytest" {
 		t.Fatalf("parse alias sql error: %s not equal %s", exp.selectAST.Expression.Expressions[2].As, err)
+	}
+}
+
+func TestParseSelectStatementNesting(t *testing.T) {
+	group := func(expr string, depth int) string {
+		return strings.Repeat("(", depth) + expr + strings.Repeat(")", depth)
+	}
+	where := func(condition string) string {
+		return "select * from S3Object s where " + condition
+	}
+	nots := strings.Repeat("NoT ", maxNestingDepth)
+	for _, tc := range []struct {
+		name    string
+		query   string
+		tooDeep bool
+	}{
+		{"parentheses at limit", where(group("true", maxNestingDepth)), false},
+		{"parentheses over limit", where(group("true", maxNestingDepth+1)), true},
+		{"prefix at limit", where(nots + "s.name is not null"), false},
+		{"not like at limit", where(nots + "s.name not like 'abc'"), false},
+		{"not between at limit", where(nots + "s.id not between 1 and 2"), false},
+		{"path at limit", where(nots + `s."data"[0]['key'] is not null`), false},
+		{"single element list", where(nots + "s.id in [1]"), true},
+		{"prefix over limit", where(nots + "not true"), true},
+		{"quoted tokens", where(nots + `s."(" = '['`), false},
+		{"sibling conditions", where(nots + "true AND (false) OR " + nots + "true"), false},
+		{"sibling list items", where("s.id in [1, " + strings.Repeat("not ", maxNestingDepth-1) + "false, (2)]"), false},
+		{"nested condition", where(group("not false", maxNestingDepth)), true},
+		{"count star", "select count(*) from S3Object", false},
+		{"count expression after star", "select count(* " + nots + "true) from S3Object", true},
+		{"select items", "select " + nots + "true, (1) from S3Object", false},
+		{"function", where(nots + "lower(s.name) = 'a'"), true},
+		{"list", where(nots + "s.id in [1, 2]"), true},
+		{"nested list item", where("s.id in [1, " + nots + "false]"), true},
+		{"between bounds", where(nots + "s.id between 1 and (2)"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseSelectStatement(tc.query)
+			if !tc.tooDeep {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			e, ok := err.(*s3Error)
+			if !ok || e.ErrorCode() != "ParseSelectFailure" || e.HTTPStatusCode() != 400 || e.Cause() != errNestingTooDeep {
+				t.Fatalf("expected nesting limit parse error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestParseSelectStatementSyntaxError(t *testing.T) {
+	_, err := ParseSelectStatement("select * from S3Object where")
+	e, ok := err.(*s3Error)
+	if !ok || e.ErrorCode() != "ParseSelectFailure" || e.Cause() == nil || e.Cause() == errNestingTooDeep {
+		t.Fatalf("expected an ordinary syntax error, got %v", err)
 	}
 }

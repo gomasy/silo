@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -240,6 +241,127 @@ func testAPIPutObjectRetentionAuthorization(obj ObjectLayer, instanceType, bucke
 	})
 }
 
+func TestSetLegalHoldCondition(t *testing.T) {
+	conditions := map[string][]string{
+		"object-lock-legal-hold": {"ON"},
+		"Object-Lock-Legal-Hold": {"ON", "OFF"},
+		"versionid":              {nullVersionID},
+	}
+	setLegalHoldCondition(conditions, "OFF")
+	if _, ok := conditions["object-lock-legal-hold"]; ok {
+		t.Error("unexpected second spelling of legal hold condition")
+	}
+	if got := conditions["Object-Lock-Legal-Hold"]; len(got) != 1 || got[0] != "OFF" {
+		t.Errorf("legal hold condition = %q, want only OFF", got)
+	}
+	if got := conditions["versionid"]; len(got) != 1 || got[0] != nullVersionID {
+		t.Errorf("version condition changed to %q", got)
+	}
+}
+
+func TestAPIPutObjectLegalHoldAuthorization(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true, LockEnabled: true},
+		objAPITest:        testAPIPutObjectLegalHoldAuthorization,
+	})
+}
+
+func testAPIPutObjectLegalHoldAuthorization(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+	allowOn := newRetentionPolicyUser(t, instance, `{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::`+bucket+`/*",
+			"Condition": {"StringEquals": {"s3:object-lock-legal-hold": "ON"}}
+		}]
+	}`)
+	denyOff := newRetentionPolicyUser(t, instance, `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{"Effect": "Allow", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::`+bucket+`/*"},
+			{"Effect": "Deny", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::`+bucket+`/*",
+			 "Condition": {"StringEquals": {"s3:object-lock-legal-hold": "OFF"}}}
+		]
+	}`)
+	bucketPolicy := []byte(`{
+		"Version": "2012-10-17",
+		"Statement": [{
+			"Effect": "Allow", "Principal": "*", "Action": "s3:PutObjectLegalHold", "Resource": "arn:aws:s3:::` + bucket + `/*",
+			"Condition": {"StringEquals": {"s3:object-lock-legal-hold": "ON"}}
+		}]
+	}`)
+	if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, bucketPolicy); err != nil {
+		t.Fatal(err)
+	}
+
+	const on = `<LegalHold><Status>ON</Status></LegalHold>`
+	const off = `<LegalHold><Status>OFF</Status></LegalHold>`
+	maxOn := on + strings.Repeat(" ", objectlock.MaxObjectLockConfigSize-len(on))
+	for _, tc := range []struct {
+		name   string
+		cred   auth.Credentials
+		body   string
+		header string
+		want   int
+	}{
+		{"conditional-allow", allowOn, on, "", http.StatusOK},
+		{"conditional-allow-with-header", allowOn, on, "OFF", http.StatusOK},
+		{"condition-unmet", allowOn, off, "", http.StatusForbidden},
+		{"condition-unmet-with-header", allowOn, off, "ON", http.StatusForbidden},
+		{"deny-condition-unmet", denyOff, on, "", http.StatusOK},
+		{"explicit-deny", denyOff, off, "", http.StatusForbidden},
+		{"explicit-deny-with-header", denyOff, off, "ON", http.StatusForbidden},
+		{"anonymous-allow", auth.AnonymousCredentials, on, "", http.StatusOK},
+		{"anonymous-deny", auth.AnonymousCredentials, off, "", http.StatusForbidden},
+		{"owner", root, off, "", http.StatusOK},
+		{"at-limit", allowOn, maxOn, "", http.StatusOK},
+		{"over-limit", allowOn, maxOn + " ", "", http.StatusBadRequest},
+		{"missing-status", root, "<LegalHold/>", "", http.StatusBadRequest},
+	} {
+		t.Run(instance+"/"+tc.name, func(t *testing.T) {
+			initial, requested := objectlock.LegalHoldOff, objectlock.LegalHoldOn
+			if tc.body == off {
+				initial, requested = objectlock.LegalHoldOn, objectlock.LegalHoldOff
+			}
+			key := "legal-hold/" + tc.name
+			before, err := obj.PutObject(t.Context(), bucket, key, mustGetPutObjReader(t, bytes.NewReader(nil), 0, "", ""), ObjectOptions{
+				Versioned:   true,
+				UserDefined: map[string]string{strings.ToLower(xhttp.AmzObjectLockLegalHold): string(initial)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := makeTestTargetURL("", bucket, key, url.Values{"legal-hold": {""}, "versionId": {before.VersionID}})
+			headers := make(map[string]string)
+			if tc.header != "" {
+				headers[xhttp.AmzObjectLockLegalHold] = tc.header
+			}
+			rec := retentionAuthzRequest(t, router, tc.cred, http.MethodPut, target, []byte(tc.body), headers)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+			after, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{VersionID: before.VersionID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want != http.StatusOK {
+				retentionOverwriteUnchanged(t, before, after)
+			} else if got := objectlock.GetObjectLegalHoldMeta(after.UserDefined).Status; got != requested {
+				t.Errorf("stored legal hold = %q, want %q", got, requested)
+			}
+		})
+	}
+
+	t.Run(instance+"/authorize-before-bucket-lookup", func(t *testing.T) {
+		target := makeTestTargetURL("", "legal-hold-missing", "object", url.Values{"legal-hold": {""}})
+		rec := retentionAuthzRequest(t, router, allowOn, http.MethodPut, target, []byte(on), nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+	})
+}
+
 // TestAPIVersionAddressedWriteRequiresReplicationTrust covers SN-2026-016: a
 // caller-chosen destination versionId is honored only for trusted replication,
 // and write paths cannot overwrite locked versions via directory keys or
@@ -262,6 +384,36 @@ func testAPIVersionAddressedWriteRequiresReplicationTrust(obj ObjectLayer, insta
 		t.Fatal(err)
 	}
 	vid := info.VersionID
+
+	for _, tc := range []struct {
+		name, key, versionID string
+		trusted, replica     bool
+		wantCode             APIErrorCode
+		wantReads            []string
+	}{
+		{name: "new version", key: "addressed"},
+		{name: "explicit version", key: "addressed", versionID: vid, wantCode: ErrAccessDenied},
+		{name: "explicit null", key: "addressed", versionID: nullVersionID, wantCode: ErrAccessDenied},
+		{name: "invalid version", key: "addressed", versionID: "invalid", wantCode: ErrInvalidVersionID},
+		{name: "directory", key: "dir/", wantReads: []string{nullVersionID}},
+		{name: "trusted marker", key: "addressed", versionID: vid, trusted: true, wantReads: []string{vid}},
+		{name: "replica", key: "addressed", versionID: vid, trusted: true, replica: true},
+	} {
+		t.Run(instanceType+"/lock preflight/"+tc.name, func(t *testing.T) {
+			ctx := withReplicationTrust(t.Context(), tc.trusted, tc.replica)
+			r := httptest.NewRequestWithContext(ctx, http.MethodPut, "/", nil)
+			r.Form = url.Values{xhttp.VersionID: {tc.versionID}}
+			var reads []string
+			getInfo := func(_ context.Context, _, _ string, opts ObjectOptions) (ObjectInfo, error) {
+				reads = append(reads, opts.VersionID)
+				return ObjectInfo{}, VersionNotFound{}
+			}
+			_, _, _, code := checkPutObjectLockAllowed(ctx, r, bucket, tc.key, getInfo, ErrNone, ErrNone, isReplicaTrusted(ctx))
+			if code != tc.wantCode || !slices.Equal(reads, tc.wantReads) {
+				t.Fatalf("got %s, reads %q, want %s, reads %q", niceError(code), reads, niceError(tc.wantCode), tc.wantReads)
+			}
+		})
+	}
 
 	unchanged := func(t *testing.T) {
 		t.Helper()
@@ -471,6 +623,141 @@ func testAPIVersionAddressedWriteRequiresReplicationTrust(obj ObjectLayer, insta
 			t.Fatalf("trusted replication did not keep its version ID: %v", err)
 		}
 	})
+}
+
+func TestRemainingRetentionDays(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 12, 0, 0, 500_000_000, time.UTC)
+	for _, tc := range []struct {
+		name  string
+		until time.Time
+		want  int
+	}{
+		{"removed", time.Time{}, 0},
+		{"expired", now.Add(-time.Hour), 0},
+		{"now", now, 0},
+		{"fraction", now.Add(time.Nanosecond), 1},
+		{"whole day", now.Add(24 * time.Hour), 1},
+		{"partial second day", now.Add(24*time.Hour + time.Nanosecond), 2},
+		{"Gregorian cycle", now.AddDate(400, 0, 0), 146097},
+	} {
+		if got := remainingRetentionDays(tc.until, now); got != tc.want {
+			t.Errorf("%s: got %d days, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRetentionHeaderPolicy(t *testing.T) {
+	defer DetectTestLeak(t)()
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t:                 t,
+		makeBucketOptions: MakeBucketOptions{VersioningEnabled: true, LockEnabled: true},
+		wrapDisk:          func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest:        testRetentionHeaderPolicy,
+	})
+}
+
+func testRetentionHeaderPolicy(obj ObjectLayer, instance, bucket string, router http.Handler, root auth.Credentials, t *testing.T) {
+	writer := newRetentionPolicyUser(t, instance, fmt.Sprintf(`{
+		"Version":"2012-10-17",
+		"Statement":[
+			{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::%[1]s/*"},
+			{"Effect":"Allow","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*",
+			 "Condition":{"NumericLessThanEquals":{"s3:object-lock-remaining-retention-days":"7"}}},
+			{"Effect":"Deny","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::%[1]s/*",
+			 "Condition":{"NumericLessThan":{"s3:object-lock-remaining-retention-days":"3"}}}
+		]
+	}`, bucket))
+	data := []byte("retention")
+	putCopyChecksumSource(t, router, root, bucket, "source", data, nil)
+	for _, tc := range []struct {
+		name   string
+		period time.Duration
+		status int
+	}{
+		{"short", 36 * time.Hour, http.StatusForbidden},
+		{"minimum", 60 * time.Hour, http.StatusOK},
+		{"maximum", 156 * time.Hour, http.StatusOK},
+		{"long", 180 * time.Hour, http.StatusForbidden},
+	} {
+		for _, op := range []string{"put", "copy", "multipart", "snowball"} {
+			t.Run(instance+"/"+op+"/"+tc.name, func(t *testing.T) {
+				key := op + "-" + tc.name
+				until := UTCNow().Add(tc.period).Truncate(time.Second)
+				headers := map[string]string{
+					xhttp.AmzObjectLockMode:            "GOVERNANCE",
+					xhttp.AmzObjectLockRetainUntilDate: until.Format(time.RFC3339),
+				}
+				method, target, body := http.MethodPut, getPutObjectURL("", bucket, key), data
+				switch op {
+				case "copy":
+					headers[xhttp.AmzCopySource] = "/" + bucket + "/source"
+					body = nil
+				case "multipart":
+					method, target, body = http.MethodPost, getNewMultipartURL("", bucket, key), nil
+				case "snowball":
+					headers[xhttp.AmzSnowballExtract] = "true"
+					target = getPutObjectURL("", bucket, "archive.tar")
+					var err error
+					body, err = newTestTarArchive(key, data)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				rec := retentionAuthzRequest(t, router, writer, method, target, body, headers)
+				if rec.Code != tc.status {
+					t.Fatalf("status = %d, want %d: %s", rec.Code, tc.status, rec.Body)
+				}
+				if op == "multipart" {
+					return // Initiation does not create an object.
+				}
+				info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+				if tc.status == http.StatusForbidden {
+					if !isErrObjectNotFound(err) {
+						t.Fatalf("expected no object, got %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				ret := objectlock.GetObjectRetentionMeta(info.UserDefined)
+				if ret.Mode != objectlock.RetGovernance || !ret.RetainUntilDate.Equal(until) {
+					t.Errorf("stored %v, want GOVERNANCE until %v", ret, until)
+				}
+			})
+		}
+	}
+
+	bucketPolicy := []byte(`{"Version":"2012-10-17","Statement":[{
+		"Effect":"Allow","Principal":"*","Action":"s3:PutObjectRetention","Resource":"arn:aws:s3:::` + bucket + `/*",
+		"Condition":{"NumericEquals":{"s3:object-lock-remaining-retention-days":"3"}}
+	}]}`)
+	if _, err := globalBucketMetadataSys.Update(t.Context(), bucket, bucketPolicyConfig, bucketPolicy); err != nil {
+		t.Fatal(err)
+	}
+	now := UTCNow()
+	threeDays := now.Add(60 * time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		want    APIErrorCode
+	}{
+		{"bucket default", nil, ErrNone},
+		{"matching", http.Header{xhttp.AmzObjectLockMode: {"COMPLIANCE"}, xhttp.AmzObjectLockRetainUntilDate: {threeDays}}, ErrNone},
+		{"longer", http.Header{xhttp.AmzObjectLockMode: {"COMPLIANCE"}, xhttp.AmzObjectLockRetainUntilDate: {now.Add(84 * time.Hour).Format(time.RFC3339)}}, ErrAccessDenied},
+		{"missing mode", http.Header{xhttp.AmzObjectLockRetainUntilDate: {threeDays}}, ErrAccessDenied},
+		{"invalid mode", http.Header{xhttp.AmzObjectLockMode: {"unknown"}, xhttp.AmzObjectLockRetainUntilDate: {threeDays}}, ErrAccessDenied},
+		{"removal", http.Header{xhttp.MinIOSourceObjectRetentionTimestamp: {now.Format(time.RFC3339)}}, ErrAccessDenied},
+	} {
+		t.Run(instance+"/anonymous/"+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPut, "/", nil)
+			req.Header = tc.headers
+			got := isPutActionAllowedWithCred(bucket, "object", req, policy.PutObjectRetentionAction, nil, auth.AnonymousCredentials, false)
+			if got != tc.want {
+				t.Errorf("retention permission = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestPutObjectRetentionClearMinimumDaysPolicy(t *testing.T) {

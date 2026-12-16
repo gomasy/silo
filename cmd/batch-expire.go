@@ -147,13 +147,18 @@ func (ef *BatchJobExpireFilter) UnmarshalYAML(value *yaml.Node) error {
 
 // Matches returns true if obj matches the filter conditions specified in ef.
 func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
+	return ef.matchesListing(obj, now) && ef.matchesMetadata(obj)
+}
+
+func (ef BatchJobExpireFilter) matchesListing(obj ObjectInfo, now time.Time) bool {
 	switch ef.Type {
 	case BatchJobExpireObject:
 		if obj.DeleteMarker {
 			return false
 		}
 	case BatchJobExpireDeleted:
-		if !obj.DeleteMarker {
+		// A version being purged can appear as a marker without deleting the key.
+		if !obj.DeleteMarker || !obj.VersionPurgeStatus.Empty() {
 			return false
 		}
 	default:
@@ -173,6 +178,10 @@ func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
 		return false
 	}
 
+	return ef.Size.InRange(obj.Size)
+}
+
+func (ef BatchJobExpireFilter) matchesMetadata(obj ObjectInfo) bool {
 	if len(ef.Tags) > 0 && !obj.DeleteMarker {
 		// Only parse object tags if tags filter is specified.
 		var tagMap map[string]string
@@ -220,7 +229,40 @@ func (ef BatchJobExpireFilter) Matches(obj ObjectInfo, now time.Time) bool {
 		}
 	}
 
-	return ef.Size.InRange(obj.Size)
+	return true
+}
+
+// matchRule authorizes all reads that can affect the first matching rule
+// before comparing any tags or metadata. A listing-only match ends the
+// candidate list, since no later rule can be selected.
+func (r *BatchJobExpire) matchRule(ctx context.Context, sub *batchJobSubmitter, obj ObjectInfo, now time.Time) (*BatchJobExpireFilter, error) {
+	var reads batchFilterReads
+	var fallback *BatchJobExpireFilter
+	var candidates []*BatchJobExpireFilter
+	for i := range r.Rules {
+		rule := &r.Rules[i]
+		if !rule.matchesListing(obj, now) {
+			continue
+		}
+		if obj.DeleteMarker || len(rule.Tags) == 0 && len(rule.Metadata) == 0 {
+			fallback = rule
+			break
+		}
+		reads.add(rule.Tags, rule.Metadata)
+		candidates = append(candidates, rule)
+	}
+	if len(candidates) == 0 {
+		return fallback, nil
+	}
+	if err := sub.authorize(ctx, reads.requests(r.Bucket, obj.Name, obj.VersionID, obj.UserTags)...); err != nil {
+		return nil, err
+	}
+	for _, rule := range candidates {
+		if rule.matchesMetadata(obj) {
+			return rule, nil
+		}
+	}
+	return fallback, nil
 }
 
 const (
@@ -390,10 +432,8 @@ func (r *BatchJobExpire) expireAuthzRequests(name, versionID, userTags string) [
 }
 
 // expireVersion deletes one version that is older than the versions the rule
-// retains. Under the object's write lock, with the version as it is then, it
-// leaves a version that Object Lock protects (ObjectLocked) and refuses one
-// that the submitter may not delete (batchJobAuthzError). An unreadable
-// version is not deleted.
+// retains. Under the object's write lock, authorize the current version
+// before reporting an Object Lock skip. An unreadable version is not deleted.
 func (r *BatchJobExpire) expireVersion(ctx context.Context, api ObjectLayer, vc *versioning.Versioning, job BatchJobRequest, exp expireObjInfo) error {
 	p, err := job.Submitter.principal(ctx)
 	if err != nil {
@@ -416,13 +456,13 @@ func (r *BatchJobExpire) expireVersion(ctx context.Context, api ObjectLayer, vc 
 		if gerr != nil && !marker {
 			return gerr
 		}
-		if enforceRetentionForDeletion(ctx, goi) {
-			return ObjectLocked{Bucket: r.Bucket, Object: exp.Name, VersionID: versionID}
-		}
 		for _, req := range r.expireAuthzRequests(exp.Name, versionID, goi.UserTags) {
 			if err := p.authorize(req); err != nil {
 				return err
 			}
+		}
+		if enforceRetentionForDeletion(ctx, goi) {
+			return ObjectLocked{Bucket: r.Bucket, Object: exp.Name, VersionID: versionID}
 		}
 		return nil
 	})
@@ -460,7 +500,9 @@ func (r *BatchJobExpire) expireVersions(ctx context.Context, api ObjectLayer, vc
 		}
 		batchLogIf(ctx, fmt.Errorf("Failed to expire %s/%s versionID=%s due to %v (attempts=%d)", r.Bucket, exp.Name, exp.VersionID, err, attempts))
 		if attempts < retryAttempts {
-			time.Sleep(delay)
+			if err := sleepContext(ctx, delay); err != nil {
+				return err
+			}
 		}
 	}
 	if exp.DeleteMarker {
@@ -473,11 +515,9 @@ func (r *BatchJobExpire) expireVersions(ctx context.Context, api ObjectLayer, vc
 
 // expireAllVersions purges every version of a key whose rule retains none,
 // with the purge of exactly that key (erasureServerPools.deleteAllVersions),
-// while the version the walk matched is still its latest. Under its lock,
-// before it deletes anything, the purge refuses the key when a version is
-// transitioned or Object Lock protects one, and has every write it would
-// delete, each copy and each revision a drive holds, authorized for the
-// submitter, with the version ID and tags it has then.
+// while the version the walk matched is still its latest. Under the lock,
+// the purge authorizes each copy and drive revision by its current version
+// ID and tags before checking for transitions and Object Lock.
 //
 // What the purge removed is counted at once; a refused key is counted in res
 // as refused, and the versions a failed purge left in res as failures. A
@@ -811,16 +851,13 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 			// actions accordingly.
 			// nolint:gocritic
 			if result.Item.IsLatest {
-				var match BatchJobExpireFilter
-				var found bool
-				for _, rule := range r.Rules {
-					if rule.Matches(result.Item, now) {
-						match = rule
-						found = true
-						break
-					}
+				match, err := r.matchRule(ctx, job.Submitter, result.Item, now)
+				if err != nil {
+					refuse(err)
+					done = true
+					break
 				}
-				if !found {
+				if match == nil {
 					continue
 				}
 
@@ -830,7 +867,7 @@ func (r *BatchJobExpire) Start(ctx context.Context, api ObjectLayer, job BatchJo
 				}
 
 				prevObj = result.Item
-				matchedFilter = match
+				matchedFilter = *match
 				versionsCount = 1
 				// Include the latest version
 				if matchedFilter.Purge.RetainVersions == 0 {

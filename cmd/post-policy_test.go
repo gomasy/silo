@@ -22,6 +22,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -34,18 +36,22 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio/internal/auth"
 	"github.com/minio/minio/internal/crypto"
+	"github.com/minio/minio/internal/event"
 	xhttp "github.com/minio/minio/internal/http"
 	"github.com/minio/minio/internal/kms"
+	"github.com/minio/minio/internal/logger"
+	"github.com/minio/minio/internal/pubsub"
+	"github.com/minio/mux"
 )
 
 const (
 	iso8601DateFormat = "20060102T150405Z"
 )
 
-func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey string, expiration time.Time) []byte {
-	t := UTCNow()
+func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey string, t, expiration time.Time) []byte {
 	// Add the expiration date.
 	expirationStr := fmt.Sprintf(`"expiration": "%s"`, expiration.Format(iso8601TimeFormat))
 	// Add the bucket condition, only accept buckets equal to the one passed.
@@ -56,7 +62,7 @@ func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey stri
 	contentLengthCondStr := `["content-length-range", 1024, 1048576]`
 	// Add the algorithm condition, only accept AWS SignV4 Sha256.
 	algorithmConditionStr := `["eq", "$x-amz-algorithm", "AWS4-HMAC-SHA256"]`
-	// Add the date condition, only accept the current date.
+	// Use the same timestamp as the signed form.
 	dateConditionStr := fmt.Sprintf(`["eq", "$x-amz-date", "%s"]`, t.Format(iso8601DateFormat))
 	// Add the credential string, only accept the credential passed.
 	credentialConditionStr := fmt.Sprintf(`["eq", "$x-amz-credential", "%s"]`, credential)
@@ -77,8 +83,7 @@ func newPostPolicyBytesV4WithContentRange(credential, bucketName, objectKey stri
 }
 
 // newPostPolicyBytesV4 - creates a bare bones postpolicy string with key and bucket matches.
-func newPostPolicyBytesV4(credential, bucketName, objectKey string, expiration time.Time) []byte {
-	t := UTCNow()
+func newPostPolicyBytesV4(credential, bucketName, objectKey string, t, expiration time.Time) []byte {
 	// Add the expiration date.
 	expirationStr := fmt.Sprintf(`"expiration": "%s"`, expiration.Format(iso8601TimeFormat))
 	// Add the bucket condition, only accept buckets equal to the one passed.
@@ -87,7 +92,7 @@ func newPostPolicyBytesV4(credential, bucketName, objectKey string, expiration t
 	keyConditionStr := fmt.Sprintf(`["eq", "$key", "%s/upload.txt"]`, objectKey)
 	// Add the algorithm condition, only accept AWS SignV4 Sha256.
 	algorithmConditionStr := `["eq", "$x-amz-algorithm", "AWS4-HMAC-SHA256"]`
-	// Add the date condition, only accept the current date.
+	// Use the same timestamp as the signed form.
 	dateConditionStr := fmt.Sprintf(`["eq", "$x-amz-date", "%s"]`, t.Format(iso8601DateFormat))
 	// Add the credential string, only accept the credential passed.
 	credentialConditionStr := fmt.Sprintf(`["eq", "$x-amz-credential", "%s"]`, credential)
@@ -187,6 +192,672 @@ func testPostPolicyReservedBucketExploit(obj ObjectLayer, instanceType string, d
 // Wrapper for calling TestPostPolicyBucketHandler tests for both Erasure multiple disks and single node setup.
 func TestPostPolicyBucketHandler(t *testing.T) {
 	ExecObjectLayerTest(t, testPostPolicyBucketHandler)
+}
+
+func TestDecodeFanOutEntries(t *testing.T) {
+	const first = `{"key":"reports/first.txt"}`
+	const last = `{"key":"reports/last.txt"}`
+	if entries, err := decodeFanOutEntries([]string{"", " \n"}); err != nil || len(entries) != 0 {
+		t.Fatalf("empty lists returned %d entries and %v", len(entries), err)
+	}
+
+	list := strings.Repeat(first+"\n", maxFanOutEntries-1)
+	entries, err := decodeFanOutEntries([]string{list, last})
+	if err != nil || len(entries) != maxFanOutEntries {
+		t.Fatalf("at limit got %d entries and %v", len(entries), err)
+	}
+	if entries[0].Key != "reports/first.txt" || entries[len(entries)-1].Key != "reports/last.txt" {
+		t.Fatal("entries out of order")
+	}
+	if entries, err := decodeFanOutEntries([]string{list, last + "\n" + first}); err == nil || len(entries) != 0 {
+		t.Fatalf("over limit got %d entries and %v", len(entries), err)
+	}
+}
+
+func TestFanOutMetadata(t *testing.T) {
+	entry := minio.PutObjectFanOutEntry{
+		UserMetadata: map[string]string{
+			"Content-Type":         "text/plain",
+			"x-amz-meta-team":      "reports",
+			"X-Minio-Meta-Week":    "42",
+			"X-Other":              "ignored",
+			xhttp.AmzObjectTagging: "source=header",
+		},
+		UserTags: map[string]string{"source": "entry"},
+	}
+	got, err := fanOutMetadata(t.Context(), entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"content-type":         "text/plain",
+		"x-amz-meta-team":      "reports",
+		"X-Minio-Meta-Week":    "42",
+		xhttp.AmzObjectTagging: "source=entry",
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("fan-out metadata = %v, want %v", got, want)
+	}
+
+	for _, key := range []string{
+		ReservedMetadataPrefix + "Example",
+		strings.ToUpper(ReservedMetadataPrefix) + "Example",
+		xhttp.AmzObjectLockMode,
+		strings.ToLower(xhttp.AmzObjectLockRetainUntilDate),
+		xhttp.AmzObjectLockLegalHold,
+	} {
+		entry.UserMetadata = map[string]string{key: "value"}
+		if got, err := fanOutMetadata(t.Context(), entry); !errors.Is(err, errInvalidArgument) || got != nil {
+			t.Errorf("metadata for %q = %v, %v, want nil, errInvalidArgument", key, got, err)
+		}
+	}
+}
+
+func TestPostPolicyMetadataSize(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, instance, bucket string, router http.Handler, cred auth.Credentials, t *testing.T) {
+			// newPostRequestV4Generic supplies the UUID and content encoding.
+			// Count the stored tags, excluding the XML wrapper and policy.
+			const tagging = "<Tagging><TagSet><Tag><Key>team</Key><Value>ops</Value></Tag></TagSet></Tagging>"
+			const tag = "team=ops"
+			n := maxHeaderSize - len("x-amz-meta-uuid") - len("1234") - len(xhttp.ContentEncoding) - len("gzip") -
+				len(xhttp.ContentDisposition) - len(xhttp.AmzObjectTagging) - len(tag)
+			for _, tc := range []struct {
+				prefix string
+				size   int
+				status int
+			}{
+				{"at-limit", n, http.StatusNoContent},
+				{"over-limit", n + 1, http.StatusBadRequest},
+			} {
+				t.Run(instance+"/"+tc.prefix, func(t *testing.T) {
+					now, region := UTCNow(), globalMinioDefaultRegion
+					var policy struct {
+						Expiration string     `json:"expiration"`
+						Conditions [][]string `json:"conditions"`
+					}
+					if err := json.Unmarshal(buildGenericPolicy(now, cred.AccessKey, region, bucket, tc.prefix, false), &policy); err != nil {
+						t.Fatal(err)
+					}
+					disposition := strings.Repeat("a", tc.size)
+					policy.Conditions = append(policy.Conditions,
+						[]string{"eq", "$content-disposition", disposition},
+						[]string{"eq", "$" + postPolicyBucketTagging, tagging})
+					raw, err := json.Marshal(policy)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := newPostRequestV4Generic("", bucket, tc.prefix, []byte("report"), cred.AccessKey, cred.SecretKey,
+						region, now, raw, map[string]string{xhttp.ContentDisposition: disposition, postPolicyBucketTagging: tagging}, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.status, rec.Body)
+					}
+					info, err := obj.GetObjectInfo(t.Context(), bucket, tc.prefix+"/upload.txt", ObjectOptions{})
+					if tc.status == http.StatusBadRequest {
+						if code := apiErrorCode(t, rec); code != "MetadataTooLarge" || !isErrObjectNotFound(err) {
+							t.Fatalf("POST error %q, lookup %v, want MetadataTooLarge and no object", code, err)
+						}
+					} else if err != nil || info.UserDefined["content-disposition"] != disposition || info.UserTags != tag {
+						t.Fatalf("stored disposition length %d, tags %q, %v, want %d and %q", len(info.UserDefined["content-disposition"]), info.UserTags, err, tc.size, tag)
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestFanOutEntryRetention(t *testing.T) {
+	until := UTCNow().Add(24 * time.Hour)
+	for _, tc := range []struct {
+		key     string
+		mode    minio.RetentionMode
+		date    *time.Time
+		wantErr error
+	}{
+		{"plain.txt", "", nil, nil},
+		{"mode.txt", minio.Governance, nil, errFanOutRetentionUnsupported},
+		{"date.txt", "", &until, errFanOutRetentionUnsupported},
+		{"both.txt", minio.Governance, &until, errFanOutRetentionUnsupported},
+	} {
+		entry := minio.PutObjectFanOutEntry{
+			Key: tc.key, Retention: tc.mode, RetainUntilDate: tc.date,
+			UserTags:     map[string]string{"team": "ops"},
+			UserMetadata: map[string]string{xhttp.AmzStorageClass: "STANDARD"},
+		}
+		dst := prepareFanOutObjects(t.Context(), []minio.PutObjectFanOutEntry{entry})[0]
+		if !errors.Is(dst.Err, tc.wantErr) {
+			t.Errorf("%s: got %v, want %v", tc.key, dst.Err, tc.wantErr)
+		}
+		if dst.Metadata[xhttp.AmzObjectTagging] != "team=ops" || dst.Metadata[xhttp.AmzStorageClass] != "STANDARD" {
+			t.Errorf("%s: missing policy metadata: %v", tc.key, dst.Metadata)
+		}
+	}
+}
+
+func TestFanOutMetadataSize(t *testing.T) {
+	const tag = "team=ops"
+	padding := strings.Repeat("d", maxHeaderSize-len(xhttp.ContentDisposition)-len(xhttp.AmzObjectTagging)-len(tag))
+	entry := minio.PutObjectFanOutEntry{
+		UserMetadata: map[string]string{xhttp.ContentDisposition: padding, xhttp.AmzObjectTagging: "team=reports"},
+		UserTags:     map[string]string{"team": "ops"},
+	}
+	if metadata, err := fanOutMetadata(t.Context(), entry); err != nil || metadata[xhttp.AmzObjectTagging] != tag {
+		t.Fatalf("entry at limit: %v", err)
+	}
+	entry.UserTags["team"] = "docs"
+	dst := prepareFanOutObjects(t.Context(), []minio.PutObjectFanOutEntry{entry})[0]
+	if !errors.Is(dst.Err, errMetadataTooLarge) || dst.Metadata[xhttp.AmzObjectTagging] != "team=docs" {
+		t.Fatalf("entry over limit: got tags %q, %v", dst.Metadata[xhttp.AmzObjectTagging], dst.Err)
+	}
+}
+
+// Capture the request info used by the deferred audit log on a single upload.
+type postPolicyAuditLayer struct {
+	ObjectLayer
+	info *logger.ReqInfo
+}
+
+func (l *postPolicyAuditLayer) PutObject(ctx context.Context, bucket, object string, data *PutObjReader, opts ObjectOptions) (ObjectInfo, error) {
+	l.info = logger.GetReqInfo(ctx)
+	return l.ObjectLayer.PutObject(ctx, bucket, object, data, opts)
+}
+
+func subscribePostEvents(t *testing.T, bucket string) <-chan event.Event {
+	t.Helper()
+	events := make(chan event.Event, 2)
+	if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectCreatedPost), events, t.Context().Done(), func(e event.Event) bool {
+		return e.S3.Bucket.Name == bucket
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func checkPostEventPrincipal(t *testing.T, events <-chan event.Event, want string) {
+	t.Helper()
+	select {
+	case e := <-events:
+		if e.UserIdentity.PrincipalID != want || e.RequestParameters["principalId"] != want {
+			t.Errorf("POST event for %q: expected principal %q, got %q in identity and %q in parameters",
+				e.S3.Object.Key, want, e.UserIdentity.PrincipalID, e.RequestParameters["principalId"])
+		}
+	default:
+		t.Fatal("missing POST event")
+	}
+}
+
+func TestPostPolicyUploadPrincipal(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, _ http.Handler, root auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{
+				"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%s/reports/*"
+			}]}`, bucket))
+			v2, err := newPostRequestV2("", bucket, "archive", root.SecretKey, map[string]string{xhttp.AmzAccessKeyID: root.AccessKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v4, err := newPostRequestV4("", bucket, "reports", []byte("report"), user.AccessKey, user.SecretKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name  string
+				req   *http.Request
+				key   string
+				owner bool
+			}{
+				{"V2", v2, root.AccessKey, true},
+				{"V4", v4, user.AccessKey, false},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					events := subscribePostEvents(t, bucket)
+					layer := &postPolicyAuditLayer{ObjectLayer: obj}
+					api := objectAPIHandlers{ObjectAPI: func() ObjectLayer { return layer }}
+					rec := httptest.NewRecorder()
+					api.PostPolicyBucketHandler(rec, mux.SetURLVars(tc.req, map[string]string{"bucket": bucket}))
+					if rec.Code != http.StatusNoContent {
+						t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+					}
+					checkPostEventPrincipal(t, events, tc.key)
+					if layer.info == nil {
+						t.Fatal("missing audit context")
+					}
+					layer.info.RLock()
+					defer layer.info.RUnlock()
+					if layer.info.Cred.AccessKey != tc.key || layer.info.Owner != tc.owner {
+						t.Errorf("audit principal = %q, owner = %v, want %q, %v", layer.info.Cred.AccessKey, layer.info.Owner, tc.key, tc.owner)
+					}
+				})
+			}
+		},
+	})
+}
+
+type fanOutResponseRecorder struct {
+	*httptest.ResponseRecorder
+	events             <-chan event.Event
+	eventsAtFirstWrite int
+}
+
+func (r *fanOutResponseRecorder) Write(p []byte) (int, error) {
+	if r.Body.Len() == 0 {
+		r.eventsAtFirstWrite = len(r.events)
+	}
+	return r.ResponseRecorder.Write(p)
+}
+
+func TestPostPolicyFanOutUpload(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, _ string, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{
+				"Effect":"Allow","Action":"s3:PutObjectFanOut","Resource":"arn:aws:s3:::%s/reports/*"
+			}]}`, bucket))
+			now, region := UTCNow(), globalMinioDefaultRegion
+			const prefix = "reports/daily"
+			t.Run("per-entry metadata", func(t *testing.T) {
+				entries := []minio.PutObjectFanOutEntry{
+					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
+					{Key: prefix + "/report.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": "reports"}},
+					{Key: prefix + "/archive" + globalDirSuffix},
+					{Key: prefix + "/labels.txt", UserMetadata: map[string]string{"X-Amz-Meta-Team": strings.Repeat("a", maxUserDataSize)}},
+				}
+				lockReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", nil)
+				objects := prepareFanOutObjects(t.Context(), entries)
+				infos, errs := fanOutPutObject(lockReq, bucket, obj, objects, []byte("report"), fanOutOptions{})
+				if !errors.Is(errs[0], errInvalidArgument) || infos[0].Name != entries[0].Key {
+					t.Fatalf("first entry = %q, %v, want its key and errInvalidArgument", infos[0].Name, errs[0])
+				}
+				if _, err := obj.GetObjectInfo(t.Context(), bucket, entries[0].Key, ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("expected rejected entry to be absent, got %v", err)
+				}
+				if errs[1] != nil || infos[1].UserDefined["X-Amz-Meta-Team"] != "reports" {
+					t.Fatalf("second entry metadata = %v, err = %v", infos[1].UserDefined, errs[1])
+				}
+				if infos[2].Name != entries[2].Key || !errors.Is(errs[2], ObjectNameInvalid{Bucket: bucket, Object: entries[2].Key}) {
+					t.Fatalf("third entry = %q, %v, want its key and ObjectNameInvalid", infos[2].Name, errs[2])
+				}
+				if infos[3].Name != entries[3].Key || !errors.Is(errs[3], errMetadataTooLarge) {
+					t.Fatalf("fourth entry = %q, %v, want its key and errMetadataTooLarge", infos[3].Name, errs[3])
+				}
+				if _, err := obj.GetObjectInfo(t.Context(), bucket, entries[3].Key, ObjectOptions{}); !isErrObjectNotFound(err) {
+					t.Fatalf("expected oversized entry to be absent, got %v", err)
+				}
+			})
+
+			makePolicy := func(keyPrefix string) []byte {
+				t.Helper()
+				var form struct {
+					Expiration string     `json:"expiration"`
+					Conditions [][]string `json:"conditions"`
+				}
+				if err := json.Unmarshal(buildGenericPolicy(now, user.AccessKey, region, bucket, prefix, false), &form); err != nil {
+					t.Fatal(err)
+				}
+				for _, cond := range form.Conditions {
+					if cond[1] == "$key" {
+						cond[0], cond[2] = "starts-with", keyPrefix
+					}
+				}
+				form.Conditions = append(form.Conditions, []string{"starts-with", "$" + postPolicyFanOutList, ""})
+				doc, err := json.Marshal(form)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return doc
+			}
+
+			daily := makePolicy(prefix + "/")
+			t.Run("events for successful entries", func(t *testing.T) {
+				until := now.Add(24 * time.Hour)
+				entries := []minio.PutObjectFanOutEntry{
+					{Key: prefix + "/start.txt"},
+					{Key: prefix + "/unsupported.txt", UserMetadata: map[string]string{xhttp.AmzObjectLockLegalHold: "OFF"}},
+					{Key: prefix + "/retained.txt", Retention: minio.Governance, RetainUntilDate: &until},
+					{Key: prefix + "/end.txt"},
+				}
+				wantErrs := []error{nil, errInvalidArgument, errFanOutRetentionUnsupported, nil}
+				var list strings.Builder
+				enc := json.NewEncoder(&list)
+				for _, entry := range entries {
+					if err := enc.Encode(entry); err != nil {
+						t.Fatal(err)
+					}
+				}
+				req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+					user.AccessKey, user.SecretKey, region, now, daily,
+					map[string]string{postPolicyFanOutList: list.String()}, false, false, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Observe every POST event before any bucket filtering.
+				events := make(chan event.Event, len(entries))
+				if err := globalHTTPListen.Subscribe(pubsub.MaskFromMaskable(event.ObjectCreatedPost), events, t.Context().Done(), nil); err != nil {
+					t.Fatal(err)
+				}
+				rec := &fanOutResponseRecorder{ResponseRecorder: httptest.NewRecorder(), events: events}
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+				}
+				if rec.eventsAtFirstWrite != 2 {
+					t.Errorf("got %d POST events before the first response write, want 2", rec.eventsAtFirstWrite)
+				}
+
+				dec := json.NewDecoder(rec.Body)
+				for i, entry := range entries {
+					var resp minio.PutObjectFanOutResponse
+					if err := dec.Decode(&resp); err != nil {
+						t.Fatal(err)
+					}
+					if resp.Key != entry.Key {
+						t.Fatalf("response %d key = %q, want %q", i, resp.Key, entry.Key)
+					}
+					if wantErr := wantErrs[i]; wantErr != nil {
+						if resp.Error != wantErr.Error() || resp.ETag != "" {
+							t.Fatalf("expected %v for %q, got %+v", wantErr, entry.Key, resp)
+						}
+						if _, err := obj.GetObjectInfo(t.Context(), bucket, entry.Key, ObjectOptions{}); !isErrObjectNotFound(err) {
+							t.Fatalf("expected rejected entry %q to be absent, got %v", entry.Key, err)
+						}
+						continue
+					}
+					if resp.Error != "" || resp.ETag == "" {
+						t.Fatalf("expected successful response for %q, got %+v", entry.Key, resp)
+					}
+					select {
+					case ev := <-events:
+						if ev.S3.Bucket.Name != bucket || ev.S3.Object.Key != entry.Key {
+							t.Errorf("POST event for %q/%q, want %q/%q", ev.S3.Bucket.Name, ev.S3.Object.Key, bucket, entry.Key)
+						}
+					default:
+						t.Errorf("missing POST event for %q", entry.Key)
+					}
+				}
+				if len(events) != 0 {
+					t.Errorf("got %d extra POST events", len(events))
+				}
+			})
+
+			const first = `{"key":"reports/daily/first.txt"}`
+			const second = `{"key":"reports/daily/second.txt"}`
+			padded := first + strings.Repeat(" ", int(maxFormFieldSize)-len(first)-len(second))
+			// Different field casing lets the request helper emit two list parts.
+			other := http.CanonicalHeaderKey(postPolicyFanOutList)
+			for _, tc := range []struct {
+				name    string
+				fields  map[string]string
+				wantErr APIErrorCode
+			}{
+				{"signature before decoding", map[string]string{postPolicyFanOutList: "{", "x-amz-signature": "invalid"}, ErrSignatureDoesNotMatch},
+				{"reserved form key", map[string]string{"key": prefix + "/${filename}" + globalDirSuffix, postPolicyFanOutList: first}, ErrInvalidObjectName},
+				{"incomplete entry", map[string]string{postPolicyFanOutList: "{"}, ErrMalformedPOSTRequest},
+				{"single list over limit", map[string]string{postPolicyFanOutList: padded + second + " "}, ErrMalformedPOSTRequest},
+				{"combined lists over limit", map[string]string{postPolicyFanOutList: padded, other: second + " "}, ErrMalformedPOSTRequest},
+				{"combined lists at limit", map[string]string{postPolicyFanOutList: padded, other: second}, ErrNone},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte("report"),
+						user.AccessKey, user.SecretKey, region, now, daily, tc.fields, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if tc.wantErr != ErrNone {
+						want := errorCodes.ToAPIErr(tc.wantErr)
+						if rec.Code != want.HTTPStatusCode || apiErrorCode(t, rec) != want.Code {
+							t.Fatalf("POST status %d, want %s: %s", rec.Code, want.Code, rec.Body.String())
+						}
+						return
+					}
+					if rec.Code != http.StatusOK {
+						t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+					}
+					for _, key := range []string{"reports/daily/first.txt", "reports/daily/second.txt"} {
+						if _, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{}); err != nil {
+							t.Errorf("expected %q to be stored: %v", key, err)
+						}
+					}
+				})
+			}
+
+			const payload = "report"
+			for _, tc := range []struct {
+				name       string
+				policy     []byte
+				secondKey  string
+				wantStatus int
+				quota      int
+			}{
+				{"policy required", nil, "reports/daily/empty.txt", http.StatusForbidden, 0},
+				{"IAM requires reports", makePolicy(""), "summary.txt", http.StatusForbidden, 0},
+				{"policy requires daily", daily, "reports/weekly.txt", http.StatusForbidden, 0},
+				{"both permitted", daily, "reports/daily/two.txt", http.StatusOK, 0},
+				{"copies at quota", daily, "reports/daily/quota.txt", http.StatusBadRequest, 2 * len(payload)},
+				{"copies below quota", daily, "reports/daily/fit.txt", http.StatusOK, 2*len(payload) + 1},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.quota > 0 {
+						setTestBucketQuota(t, bucket, tc.quota)
+					}
+					keys := []string{prefix + "/" + mustGetUUID(), tc.secondKey}
+					var list strings.Builder
+					enc := json.NewEncoder(&list)
+					for _, key := range keys {
+						if err := enc.Encode(map[string]string{"key": key}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					req, err := newPostRequestV4Generic("", bucket, prefix, []byte(payload),
+						user.AccessKey, user.SecretKey, region, now, tc.policy,
+						map[string]string{postPolicyFanOutList: list.String()}, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					events := subscribePostEvents(t, bucket)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.wantStatus {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+					}
+					if tc.wantStatus == http.StatusBadRequest && apiErrorCode(t, rec) != errorCodes.ToAPIErr(ErrAdminBucketQuotaExceeded).Code {
+						t.Fatalf("expected quota error: %s", rec.Body.String())
+					}
+					for _, key := range keys {
+						_, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if tc.wantStatus == http.StatusOK {
+							checkPostEventPrincipal(t, events, user.AccessKey)
+							if err != nil {
+								t.Errorf("expected %q to be stored: %v", key, err)
+							}
+						} else if !isErrObjectNotFound(err) {
+							t.Errorf("expected %q to be absent, got %v", key, err)
+						}
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestPostPolicyUploadSignatureConditions(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(_ ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/archive/*",
+				 "Condition":{"StringEquals":{"s3:authType":"POST","s3:signatureversion":"AWS"}}},
+				{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::%[1]s/reports/*",
+				 "Condition":{"StringEquals":{"s3:authType":"POST","s3:signatureversion":"AWS4-HMAC-SHA256"}}}
+			]}`, bucket))
+
+			for _, tc := range []struct {
+				prefix    string
+				version   string
+				extraAuth bool
+				want      int
+			}{
+				{"archive", "V2", false, http.StatusNoContent},
+				{"reports", "V4", false, http.StatusNoContent},
+				{"archive", "V4", false, http.StatusForbidden},
+				{"reports", "V2", false, http.StatusForbidden},
+				// The router still rejects multiple authentication methods
+				// before handing a form to the upload handler.
+				{"archive", "V2", true, http.StatusBadRequest},
+				{"reports", "V4", true, http.StatusBadRequest},
+			} {
+				name := backend + "/" + tc.prefix + "/" + tc.version
+				if tc.extraAuth {
+					name += "/multiple-auth"
+				}
+				t.Run(name, func(t *testing.T) {
+					var req *http.Request
+					var err error
+					if tc.version == "V2" {
+						req, err = newPostRequestV2("", bucket, tc.prefix, user.SecretKey, map[string]string{xhttp.AmzAccessKeyID: user.AccessKey})
+					} else {
+						req, err = newPostRequestV4("", bucket, tc.prefix, []byte("report"), user.AccessKey, user.SecretKey)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.extraAuth {
+						req.Header.Set(xhttp.Authorization, jwtAlgorithm+" test")
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.want {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+					}
+				})
+			}
+		},
+	})
+}
+
+func TestPostPolicyUploadConditions(t *testing.T) {
+	ExecObjectLayerAPITest(ExecObjectLayerAPITestArgs{
+		t: t, endpoints: []string{"PostPolicy"},
+		wrapDisk: func(d StorageAPI) StorageAPI { return plentySpaceStorage{StorageAPI: d} },
+		objAPITest: func(obj ObjectLayer, backend, bucket string, router http.Handler, _ auth.Credentials, t *testing.T) {
+			user := createTestPolicyUser(t, fmt.Sprintf(`{"Version":"2012-10-17","Statement":[
+				{"Effect":"Allow","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":["blue","green","yellow","red"],"s3:x-amz-storage-class":"STANDARD"}}},
+				{"Effect":"Deny","Action":"s3:PutObjectTagging","Resource":"arn:aws:s3:::%[1]s/*",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"red"}}},
+				{"Effect":"Deny","Action":"s3:PutObjectTagging",
+				 "Resource":["arn:aws:s3:::%[1]s/untagged-only/upload.txt","arn:aws:s3:::%[1]s/copies/upload.txt"]},
+				{"Effect":"Deny","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*/upload.txt",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"yellow"}}},
+				{"Effect":"Deny","Action":"s3:Put*","Resource":"arn:aws:s3:::%[1]s/*/b.txt",
+				 "Condition":{"StringEquals":{"s3:RequestObjectTag/team":"blue"}}}
+			]}`, bucket))
+			for _, tc := range []struct {
+				name   string
+				fanOut bool
+				team   string
+				class  string
+				status int
+			}{
+				{"form", false, "blue", "STANDARD", http.StatusNoContent},
+				{"form-tag-permission", false, "red", "STANDARD", http.StatusForbidden},
+				{"untagged-only", false, "blue", "STANDARD", http.StatusForbidden},
+				{"form-tag", false, "yellow", "STANDARD", http.StatusForbidden},
+				{"form-class", false, "blue", "REDUCED_REDUNDANCY", http.StatusForbidden},
+				// The form key needs only the fan-out action. Both destinations need tagging.
+				{"copies", true, "green", "STANDARD", http.StatusOK},
+				{"second-tag-permission", true, "red", "STANDARD", http.StatusForbidden},
+				{"second-form-key", true, "yellow", "STANDARD", http.StatusForbidden},
+				{"second-destination", true, "blue", "STANDARD", http.StatusForbidden},
+				{"second-class", true, "green", "REDUCED_REDUNDANCY", http.StatusForbidden},
+			} {
+				t.Run(backend+"/"+tc.name, func(t *testing.T) {
+					now, region := UTCNow(), globalMinioDefaultRegion
+					var form struct {
+						Expiration string     `json:"expiration"`
+						Conditions [][]string `json:"conditions"`
+					}
+					if err := json.Unmarshal(buildGenericPolicy(now, user.AccessKey, region, bucket, tc.name, false), &form); err != nil {
+						t.Fatal(err)
+					}
+					prefix := tc.name + "/"
+					fields := make(map[string]string)
+					wantTags := map[string]string{prefix + "upload.txt": "team=" + tc.team}
+					if tc.fanOut {
+						for _, cond := range form.Conditions {
+							if cond[1] == "$key" {
+								cond[0], cond[2] = "starts-with", prefix
+							}
+						}
+						form.Conditions = append(form.Conditions, []string{"starts-with", "$" + postPolicyFanOutList, ""})
+						var list strings.Builder
+						enc := json.NewEncoder(&list)
+						for _, entry := range []minio.PutObjectFanOutEntry{
+							{
+								Key: prefix + "a.txt", UserTags: map[string]string{"team": "blue"},
+								UserMetadata: map[string]string{xhttp.AmzStorageClass: "STANDARD"},
+							},
+							{
+								Key: prefix + "b.txt", UserTags: map[string]string{"team": tc.team},
+								UserMetadata: map[string]string{"X-Amz-Storage-Class": tc.class},
+							},
+						} {
+							if err := enc.Encode(entry); err != nil {
+								t.Fatal(err)
+							}
+						}
+						fields[postPolicyFanOutList] = list.String()
+						wantTags = map[string]string{prefix + "a.txt": "team=blue", prefix + "b.txt": "team=" + tc.team}
+					} else {
+						fields[postPolicyBucketTagging] = "<Tagging><TagSet><Tag><Key>team</Key><Value>" + tc.team + "</Value></Tag></TagSet></Tagging>"
+						fields[xhttp.AmzStorageClass] = tc.class
+						for name, value := range fields {
+							form.Conditions = append(form.Conditions, []string{"eq", "$" + name, value})
+						}
+					}
+					doc, err := json.Marshal(form)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req, err := newPostRequestV4Generic("", bucket, tc.name, []byte("report"),
+						user.AccessKey, user.SecretKey, region, now, doc, fields, false, false, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					if rec.Code != tc.status {
+						t.Fatalf("POST status %d, want %d: %s", rec.Code, tc.status, rec.Body.String())
+					}
+					for key, want := range wantTags {
+						info, err := obj.GetObjectInfo(t.Context(), bucket, key, ObjectOptions{})
+						if tc.status == http.StatusForbidden {
+							if !isErrObjectNotFound(err) {
+								t.Errorf("expected %q to be absent, got %v", key, err)
+							}
+							continue
+						}
+						if err != nil || info.UserTags != want || info.StorageClass != "STANDARD" {
+							t.Errorf("%q: tags=%q, class=%q, err=%v, want %q, STANDARD", key, info.UserTags, info.StorageClass, err, want)
+						}
+					}
+				})
+			}
+		},
+	})
 }
 
 func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
@@ -292,6 +963,21 @@ func TestPostPolicyUploadWithRequiredKMSKey(t *testing.T) {
 				if rec.Code != http.StatusBadRequest {
 					t.Fatalf("%s returned %d, want 400: %s", bad.name, rec.Code, rec.Body.String())
 				}
+			}
+
+			// A signed form must respect the same encoded context limit as a header.
+			raw := `{"tenant":"` + strings.Repeat("a", base64.StdEncoding.DecodedLen(maxHeaderSize)) + `"}`
+			tooLarge := postSignedForm(user, map[string]string{
+				xhttp.AmzServerSideEncryption:           xhttp.AmzEncryptionKMS,
+				xhttp.AmzServerSideEncryptionKmsID:      keyID,
+				xhttp.AmzServerSideEncryptionKmsContext: base64.StdEncoding.EncodeToString([]byte(raw)),
+			})
+			var response APIErrorResponse
+			if err := xml.Unmarshal(tooLarge.Body.Bytes(), &response); err != nil || tooLarge.Code != http.StatusBadRequest || response.Code != "InvalidArgument" {
+				t.Fatalf("oversized context: got %d %s, want 400 InvalidArgument (decode: %v)", tooLarge.Code, tooLarge.Body.String(), err)
+			}
+			if _, err := obj.GetObjectInfo(t.Context(), bucket, prefix+"/upload.txt", ObjectOptions{}); !isErrObjectNotFound(err) {
+				t.Fatalf("expected no object after rejected upload, got %v", err)
 			}
 
 			rec := postSignedForm(user, map[string]string{
@@ -426,6 +1112,43 @@ func testPostPolicyBucketHandler(obj ObjectLayer, instanceType string, t TestErr
 		apiRouter.ServeHTTP(rec, req)
 		if rec.Code != test.expectedStatus {
 			t.Fatalf("Test %d: %s: Expected the response status to be `%d`, but instead found `%d`, Resp: %s", i+1, instanceType, test.expectedStatus, rec.Code, rec.Body)
+		}
+	}
+
+	// A leading slash is allowed, and dots within a name are ordinary characters.
+	req, err := newPostRequestV2("", bucketName, "/.photos/2026..12", credentials.SecretKey,
+		map[string]string{xhttp.AmzAccessKeyID: credentials.AccessKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	apiRouter.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("%s: dotted key returned %d: %s", instanceType, rec.Code, rec.Body)
+	}
+	if _, err := obj.GetObjectInfo(context.Background(), bucketName, ".photos/2026..12/upload.txt", opts); err != nil {
+		t.Fatalf("%s: reading dotted key: %v", instanceType, err)
+	}
+
+	// Validate the expanded key before normalizing a leading slash.
+	want := errorCodes[ErrInvalidObjectName]
+	for _, tc := range []struct {
+		prefix, filename string
+	}{
+		{"testobject", "upload.txt" + globalDirSuffix},
+		{"/photos/.", "upload.txt"},
+		{"/photos/..", "upload.txt"},
+	} {
+		req, err := newPostRequestV2WithFilename("", bucketName, tc.prefix, tc.filename,
+			credentials.SecretKey, map[string]string{xhttp.AmzAccessKeyID: credentials.AccessKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		apiRouter.ServeHTTP(rec, req)
+		var resp APIErrorResponse
+		if rec.Code != want.HTTPStatusCode || xmlDecoder(rec.Body, &resp, 0) != nil || resp.Code != want.Code {
+			t.Fatalf("%s: expanded key %q returned %d %q, want %d %q", instanceType, tc.prefix+"/"+tc.filename, rec.Code, resp.Code, want.HTTPStatusCode, want.Code)
 		}
 	}
 
@@ -790,6 +1513,10 @@ func postPresignSignatureV4(policyBase64 string, t time.Time, secretAccessKey, l
 }
 
 func newPostRequestV2(endPoint, bucketName, objectName string, secretKey string, formInputData map[string]string) (*http.Request, error) {
+	return newPostRequestV2WithFilename(endPoint, bucketName, objectName, "upload.txt", secretKey, formInputData)
+}
+
+func newPostRequestV2WithFilename(endPoint, bucketName, objectName, filename, secretKey string, formInputData map[string]string) (*http.Request, error) {
 	// Expire the request five minutes from now.
 	expirationTime := UTCNow().Add(time.Minute * 5)
 	// Create a new post policy.
@@ -818,7 +1545,7 @@ func newPostRequestV2(endPoint, bucketName, objectName string, secretKey string,
 		w.WriteField(k, v)
 	}
 	// Set the File formData
-	writer, err := w.CreateFormFile("file", "upload.txt")
+	writer, err := w.CreateFormFile("file", filename)
 	if err != nil {
 		// return nil, err
 		return nil, err
@@ -840,15 +1567,25 @@ func newPostRequestV2(endPoint, bucketName, objectName string, secretKey string,
 	return req, nil
 }
 
+func TestGenericPostPolicyUsesFormTime(t *testing.T) {
+	signedAt := time.Date(2025, 7, 1, 23, 59, 59, 0, time.UTC)
+	for _, withRange := range []bool{false, true} {
+		policy := buildGenericPolicy(signedAt, "example", "test-region", "bucket", "prefix", withRange)
+		if !bytes.Contains(policy, []byte(signedAt.Format(iso8601DateFormat))) {
+			t.Errorf("content length range %v: mismatched form date in %s", withRange, policy)
+		}
+	}
+}
+
 func buildGenericPolicy(t time.Time, accessKey, region, bucketName, objectName string, contentLengthRange bool) []byte {
 	// Expire the request five minutes from now.
 	expirationTime := t.Add(time.Minute * 5)
 
 	credStr := getCredentialString(accessKey, region, t)
 	// Create a new post policy.
-	policy := newPostPolicyBytesV4(credStr, bucketName, objectName, expirationTime)
+	policy := newPostPolicyBytesV4(credStr, bucketName, objectName, t, expirationTime)
 	if contentLengthRange {
-		policy = newPostPolicyBytesV4WithContentRange(credStr, bucketName, objectName, expirationTime)
+		policy = newPostPolicyBytesV4WithContentRange(credStr, bucketName, objectName, t, expirationTime)
 	}
 	return policy
 }

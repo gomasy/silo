@@ -289,9 +289,10 @@ func (config *Config) ToRetention() Retention {
 		t, err := UTCNowNTP()
 		if err != nil {
 			lockLogIf(context.Background(), err)
-			// Do not change any configuration
-			// upon NTP failure.
-			return r
+			// Use local UTC only to convert the rule to a duration. A zero
+			// duration means no default. Writes still require UTCNowNTP
+			// to determine the retain-until date.
+			t = time.Now().UTC()
 		}
 
 		if config.Rule.DefaultRetention.Days != nil {
@@ -304,13 +305,13 @@ func (config *Config) ToRetention() Retention {
 	return r
 }
 
-// Maximum 4KiB size per object lock config.
-const maxObjectLockConfigSize = 1 << 12
+// MaxObjectLockConfigSize limits Object Lock configuration and legal hold XML.
+const MaxObjectLockConfigSize = 1 << 12
 
 // ParseObjectLockConfig parses ObjectLockConfig from xml
 func ParseObjectLockConfig(reader io.Reader) (*Config, error) {
 	config := Config{}
-	if err := xml.NewDecoder(io.LimitReader(reader, maxObjectLockConfigSize)).Decode(&config); err != nil {
+	if err := xml.NewDecoder(io.LimitReader(reader, MaxObjectLockConfigSize)).Decode(&config); err != nil {
 		return nil, err
 	}
 
@@ -330,6 +331,19 @@ type RetentionDate struct {
 	time.Time
 }
 
+// parseRetentionDate accepts the same ISO 8601 and RFC 3339 dates for XML and headers.
+func parseRetentionDate(s string) (RetentionDate, error) {
+	t, err := amztime.ISO8601Parse(s)
+	if err != nil {
+		return RetentionDate{}, ErrInvalidRetentionDate
+	}
+	// Metadata stores a four-digit UTC year. Applying the offset can change the year.
+	if year := t.UTC().Year(); year < 0 || year > 9999 {
+		return RetentionDate{}, ErrInvalidRetentionDate
+	}
+	return RetentionDate{t}, nil
+}
+
 // UnmarshalXML parses date from Retention and validates date format
 func (rDate *RetentionDate) UnmarshalXML(d *xml.Decoder, startElement xml.StartElement) error {
 	var dateStr string
@@ -337,15 +351,12 @@ func (rDate *RetentionDate) UnmarshalXML(d *xml.Decoder, startElement xml.StartE
 	if err != nil {
 		return err
 	}
-	// While AWS documentation mentions that the date specified
-	// must be present in ISO 8601 format, in reality they allow
-	// users to provide RFC 3339 compliant dates.
-	retDate, err := amztime.ISO8601Parse(dateStr)
+	retDate, err := parseRetentionDate(dateStr)
 	if err != nil {
-		return ErrInvalidRetentionDate
+		return err
 	}
 
-	*rDate = RetentionDate{retDate}
+	*rDate = retDate
 	return nil
 }
 
@@ -432,8 +443,9 @@ func IsObjectLockRequested(h http.Header) bool {
 	return IsObjectLockLegalHoldRequested(h) || IsObjectLockRetentionRequested(h)
 }
 
-// ParseObjectLockRetentionHeaders parses http headers to extract retention mode and retention date
-func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (rmode RetMode, r RetentionDate, err error) {
+// ParseObjectLockRetentionFields reads the mode and date without consulting the
+// clock. A missing or invalid pair always returns a zero date and an error.
+func ParseObjectLockRetentionFields(h http.Header) (rmode RetMode, r RetentionDate, err error) {
 	retMode := h.Get(AmzObjectLockMode)
 	dateStr := h.Get(AmzObjectLockRetainUntilDate)
 	if len(retMode) == 0 || len(dateStr) == 0 {
@@ -445,13 +457,15 @@ func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (r
 		return rmode, r, ErrUnknownWORMModeDirective
 	}
 
-	var retDate time.Time
-	// While AWS documentation mentions that the date specified
-	// must be present in ISO 8601 format, in reality they allow
-	// users to provide RFC 3339 compliant dates.
-	retDate, err = amztime.ISO8601Parse(dateStr)
+	r, err = parseRetentionDate(dateStr)
+	return rmode, r, err
+}
+
+// ParseObjectLockRetentionHeaders parses http headers to extract retention mode and retention date
+func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (rmode RetMode, r RetentionDate, err error) {
+	rmode, retDate, err := ParseObjectLockRetentionFields(h)
 	if err != nil {
-		return rmode, r, ErrInvalidRetentionDate
+		return rmode, r, err
 	}
 	t, err := UTCNowNTP()
 	if err != nil {
@@ -463,7 +477,7 @@ func ParseObjectLockRetentionHeaders(h http.Header, allowPastRetainDate bool) (r
 		return rmode, r, ErrPastObjectLockRetainDate
 	}
 
-	return rmode, RetentionDate{retDate}, nil
+	return rmode, retDate, nil
 }
 
 func lookupMetaFold(meta map[string]string, key string) (string, bool) {
@@ -493,9 +507,13 @@ func GetObjectRetentionMeta(meta map[string]string) ObjectRetention {
 		return ObjectRetention{}
 	}
 
-	if tillStr, ok := lookupMetaFold(meta, AmzObjectLockRetainUntilDate); ok {
-		if t, e := amztime.ISO8601Parse(tillStr); e == nil {
+	if tillStr, ok := lookupMetaFold(meta, AmzObjectLockRetainUntilDate); ok && tillStr != "" {
+		if t, err := amztime.ISO8601Parse(tillStr); err == nil {
 			retainTill = RetentionDate{t.UTC()}
+		} else if mode.Valid() {
+			// An unreadable expiry cannot establish that retention has ended.
+			// Keep it active through the last representable UTC second.
+			retainTill = RetentionDate{time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)}
 		}
 	}
 	return ObjectRetention{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/", Mode: mode, RetainUntilDate: retainTill}
@@ -571,7 +589,7 @@ func (l *ObjectLegalHold) IsEmpty() bool {
 
 // ParseObjectLegalHold decodes the XML into ObjectLegalHold
 func ParseObjectLegalHold(reader io.Reader) (hold *ObjectLegalHold, err error) {
-	buf, err := io.ReadAll(io.LimitReader(reader, maxObjectLockConfigSize))
+	buf, err := io.ReadAll(io.LimitReader(reader, MaxObjectLockConfigSize))
 	if err != nil {
 		return nil, err
 	}

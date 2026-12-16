@@ -27,9 +27,11 @@ import (
 	"github.com/minio/minio-go/v7/pkg/s3utils"
 )
 
-// Checks on CopyObject arguments, bucket and object.
+// All CopyObject destinations follow PutObject rules, including metadata-only
+// self-copies and replica updates. A legacy key that only passes checkGetObjArgs
+// can still be copied to a valid destination.
 func checkCopyObjArgs(ctx context.Context, bucket, object string) error {
-	return checkBucketAndObjectNames(ctx, bucket, object)
+	return checkPutObjectArgs(ctx, bucket, object)
 }
 
 // Checks on GetObject arguments, bucket and object.

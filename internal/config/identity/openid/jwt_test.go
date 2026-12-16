@@ -24,7 +24,9 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +51,11 @@ func TestUpdateClaimsExpiry(t *testing.T) {
 		expectedFailure bool
 	}{
 		{"", "", true},
+		{nil, "", true},
+		{nil, "900", true},
+		{"0", "", true},
+		{json.Number("0"), "900", true},
+		{"-1", "", true},
 		{"-1", "0", true},
 		{"-1", "900", true},
 		{"1574812326", "900", false},
@@ -137,6 +144,8 @@ func initCountingJWKSServer(body []byte) (*httptest.Server, *atomic.Int32) {
 	return server, &hits
 }
 
+const testIssuer = "https://idp.example/staff"
+
 func newTestOpenIDConfig(t *testing.T, serverURL, clientID, clientSecret string) Config {
 	t.Helper()
 
@@ -148,15 +157,13 @@ func newTestOpenIDConfig(t *testing.T, serverURL, clientID, clientSecret string)
 	provider := providerCfg{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
+		DiscoveryDoc: DiscoveryDoc{Issuer: testIssuer},
 	}
 	provider.JWKS.URL = u
 
 	return Config{
 		Enabled: true,
-		pubKeys: publicKeys{
-			RWMutex: &sync.RWMutex{},
-			pkMap:   map[string]crypto.PublicKey{},
-		},
+		pubKeys: newPublicKeys(),
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{
 			DummyRoleARN: &provider,
 		},
@@ -169,14 +176,18 @@ func newTestOpenIDConfig(t *testing.T, serverURL, clientID, clientSecret string)
 	}
 }
 
-func mustSignRS256Token(t *testing.T, privateKey *rsa.PrivateKey, kid, audience, subject string) string {
+func mustSignRS256Token(t *testing.T, privateKey *rsa.PrivateKey, kid, audience, subject string, issuer any) string {
 	t.Helper()
 
-	token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, jwtgo.MapClaims{
+	claims := jwtgo.MapClaims{
 		"aud": audience,
 		"exp": time.Now().Add(time.Hour).Unix(),
 		"sub": subject,
-	})
+	}
+	if issuer != nil {
+		claims["iss"] = issuer
+	}
+	token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, claims)
 	token.Header["kid"] = kid
 
 	tokenString, err := token.SignedString(privateKey)
@@ -194,6 +205,7 @@ func TestJWTRejectsHMACType(t *testing.T) {
 	jwt := &jwtgo.Token{
 		Method: jwtgo.SigningMethodHS256,
 		Claims: jwtgo.StandardClaims{
+			Issuer:    testIssuer,
 			ExpiresAt: 253428928061,
 			Audience:  "76b95ae5-33ef-4283-97b7-d2a85dc2d8f4",
 		},
@@ -214,19 +226,15 @@ func TestJWTRejectsHMACType(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pubKeys := publicKeys{
-		RWMutex: &sync.RWMutex{},
-		pkMap:   map[string]crypto.PublicKey{},
-	}
-
 	provider := providerCfg{
+		DiscoveryDoc: DiscoveryDoc{Issuer: testIssuer},
 		ClientID:     "76b95ae5-33ef-4283-97b7-d2a85dc2d8f4",
 		ClientSecret: "WNGvKVyyNmXq0TraSvjaDN9CtpFgx35IXtGEffMCPR0",
 	}
 	provider.JWKS.URL = u1
 	cfg := Config{
 		Enabled: true,
-		pubKeys: pubKeys,
+		pubKeys: newPublicKeys(),
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{
 			DummyRoleARN: &provider,
 		},
@@ -241,7 +249,7 @@ func TestJWTRejectsHMACType(t *testing.T) {
 	if err = cfg.PopulatePublicKey(DummyRoleARN); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.pubKeys.get(provider.ClientID) != nil {
+	if cfg.pubKeys.get(DummyRoleARN, provider.ClientID) != nil {
 		t.Fatal("client secret must not be used as a JWT verification key")
 	}
 
@@ -267,7 +275,7 @@ func TestJWTAcceptsRS256(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	token := mustSignRS256Token(t, privateKey, keyID, clientID, subject)
+	token := mustSignRS256Token(t, privateKey, keyID, clientID, subject, testIssuer)
 	claims := map[string]any{}
 	if err := cfg.Validate(t.Context(), DummyRoleARN, token, "", "", claims); err != nil {
 		t.Fatalf("expected RS256 ID token to be accepted, got: %v", err)
@@ -277,6 +285,174 @@ func TestJWTAcceptsRS256(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected only the initial JWKS fetch, got %d requests", hits.Load())
+	}
+}
+
+func TestJWTExpiry(t *testing.T) {
+	t.Setenv(config.EnvMinioStsDuration, "")
+	const kid = "current"
+	key := mustGenerateRSAKey(t)
+	cfg := newTestOpenIDConfig(t, "https://idp.example/keys", "app", "")
+	cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &key.PublicKey})
+
+	validExp := time.Now().Add(time.Hour).Unix()
+	for _, tc := range []struct {
+		name    string
+		exp     any
+		wantErr error
+	}{
+		{"missing", nil, ErrTokenExpired},
+		{"zero", 0, ErrTokenExpired},
+		{"valid", validExp, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwtgo.MapClaims{"iss": testIssuer, "aud": "app", "sub": "user"}
+			if tc.exp != nil {
+				claims["exp"] = tc.exp
+			}
+			token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, claims)
+			token.Header["kid"] = kid
+			signed, err := token.SignedString(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, dsecs := range []string{"", "900"} {
+				// An expiry from a previous validation cannot supply a missing claim.
+				out := map[string]any{"exp": validExp}
+				earliest := time.Now().Add(15 * time.Minute).Unix()
+				err := cfg.Validate(t.Context(), DummyRoleARN, signed, "", dsecs, out)
+				if err != tc.wantErr {
+					t.Fatalf("duration %q: got %v, want %v", dsecs, err, tc.wantErr)
+				}
+				if err != nil {
+					continue
+				}
+				if dsecs == "" {
+					if out["exp"] != float64(validExp) {
+						t.Errorf("expected original expiry, got %v", out["exp"])
+					}
+				} else if got, ok := out["exp"].(int64); !ok || got < earliest || got > time.Now().Add(15*time.Minute).Unix() {
+					t.Errorf("expected 15 minute session, got expiry %v", out["exp"])
+				}
+			}
+		})
+	}
+}
+
+func TestJWTClientID(t *testing.T) {
+	const kid = "current"
+	key := mustGenerateRSAKey(t)
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		aud      any
+		azp      any
+		wantErr  string
+	}{
+		{"single audience", "app", "app", nil, ""},
+		{"multiple audiences", "app", []string{"service", "app"}, nil, ""},
+		{"ignore non-string entries", "app", []any{nil, 1, "app"}, nil, ""},
+		{"literal comma", "app,east", "app,east", nil, ""},
+		{"audience case", "app", "App", nil, azpClaim},
+		{"audience comma", "app", "app,east", nil, azpClaim},
+		{"audience space", "app", "app ", nil, azpClaim},
+		{"array element", "app", []string{"service", "app,east"}, nil, azpClaim},
+		{"authorized party", "app", "service", "app", ""},
+		{"authorized party array", "app", "service", []string{"other", "app"}, ""},
+		{"authorized party comma", "app", "service", "app,east", azpClaim},
+		{"authorized party space", "app", "service", []string{" app"}, azpClaim},
+		{"missing audience", "app", nil, "app", audClaim},
+		{"invalid audience type", "app", true, "app", audClaim},
+		{"empty ID", "", "", nil, azpClaim},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newTestOpenIDConfig(t, "https://idp.example/keys", tc.clientID, "")
+			cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &key.PublicKey})
+			claims := jwtgo.MapClaims{
+				"iss": testIssuer,
+				"sub": "user",
+				"exp": time.Now().Add(time.Hour).Unix(),
+			}
+			if tc.aud != nil {
+				claims[audClaim] = tc.aud
+			}
+			if tc.azp != nil {
+				claims[azpClaim] = tc.azp
+			}
+			token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, claims)
+			token.Header["kid"] = kid
+			signed, err := token.SignedString(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = cfg.Validate(t.Context(), DummyRoleARN, signed, "", "", map[string]any{})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), "`"+tc.wantErr+"`") {
+					t.Fatalf("expected %s claim error, got %v", tc.wantErr, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestJWTSizeLimit(t *testing.T) {
+	const (
+		limit = 64 * 1024
+		kid   = "rsa-kid"
+	)
+	key := mustGenerateRSAKey(t)
+	server, hits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &key.PublicKey))
+	defer server.Close()
+	cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+	if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
+		t.Fatal(err)
+	}
+
+	sign := func(n int) string {
+		t.Helper()
+		token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, jwtgo.MapClaims{
+			"iss":    testIssuer,
+			"aud":    "client",
+			"sub":    "user",
+			"exp":    time.Now().Add(time.Hour).Unix(),
+			"groups": []string{strings.Repeat("g", n)},
+		})
+		token.Header["kid"] = kid
+		signed, err := token.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+
+	// Fill the remaining encoded space with complete base64 groups.
+	n := base64.RawURLEncoding.DecodedLen(limit - len(sign(0)))
+	atLimit, overLimit := sign(n), sign(n+1)
+	if len(atLimit) != limit || len(overLimit) != limit+1 {
+		t.Fatalf("unexpected signed token sizes: %d and %d", len(atLimit), len(overLimit))
+	}
+	claims := map[string]any{}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, atLimit, "", "", claims); err != nil {
+		t.Fatalf("valid token at the size limit: %v", err)
+	}
+	if claims["sub"] != "user" {
+		t.Error("missing subject at the size limit")
+	}
+
+	claims = map[string]any{"iss": "original"}
+	err := cfg.Validate(t.Context(), DummyRoleARN, overLimit, "", "", claims)
+	if err == nil || !strings.Contains(err.Error(), "65536 bytes") {
+		t.Fatalf("expected a token size error, got %v", err)
+	}
+	if len(claims) != 1 || claims["iss"] != "original" {
+		t.Error("oversized token changed the caller's claims")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("expected only the initial JWKS fetch, got %d requests", got)
 	}
 }
 
@@ -292,10 +468,16 @@ func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	defer server.Close()
 
 	cfg := newTestOpenIDConfig(t, server.URL, clientID, "unused-secret")
-	token := mustSignRS256Token(t, privateKey, keyID, clientID, subject)
+	previous := mustGenerateRSAKey(t)
+	initial := mustMarshalRSAJWKS(t, "previous", &previous.PublicKey)
+	if err := cfg.pubKeys.parseAndReplace(DummyRoleARN, bytes.NewReader(initial)); err != nil {
+		t.Fatal(err)
+	}
 
+	token := mustSignRS256Token(t, privateKey, keyID, clientID, subject, testIssuer)
 	claims := map[string]any{}
-	if err := cfg.Validate(t.Context(), DummyRoleARN, token, "", "", claims); err != nil {
+	clone := cfg.Clone()
+	if err := clone.Validate(t.Context(), DummyRoleARN, token, "", "", claims); err != nil {
 		t.Fatalf("expected retry path to refresh JWKS and accept the token, got: %v", err)
 	}
 	if got := claims["sub"]; got != subject {
@@ -303,6 +485,257 @@ func TestJWTRetryRefreshesPublicKey(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("expected one JWKS refresh during retry, got %d requests", hits.Load())
+	}
+	if cfg.pubKeys.get(DummyRoleARN, "previous") != nil {
+		t.Fatal("refresh through clone retained a key absent from the new set")
+	}
+	if !privateKey.PublicKey.Equal(cfg.pubKeys.get(DummyRoleARN, keyID)) {
+		t.Fatal("expected the refreshed key in the shared cache")
+	}
+}
+
+func TestJWTRefreshSkipsParseAndClaimErrors(t *testing.T) {
+	const kid = "current"
+	key := mustGenerateRSAKey(t)
+	server, hits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &key.PublicKey))
+	defer server.Close()
+	cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+	if err := cfg.PopulatePublicKey(DummyRoleARN); err != nil {
+		t.Fatal(err)
+	}
+
+	token := jwtgo.NewWithClaims(jwtgo.SigningMethodRS256, jwtgo.MapClaims{
+		"iss": testIssuer,
+		"aud": "client",
+		"sub": "user",
+		"exp": time.Now().Add(-time.Hour).Unix(),
+	})
+	token.Header["kid"] = kid
+	expired, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cfg.Validate(t.Context(), DummyRoleARN, "invalid", "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenMalformed) {
+		t.Fatalf("expected a parsing error, got %v", err)
+	}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, expired, "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenExpired) {
+		t.Fatalf("expected an expiry error, got %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected only the initial JWKS fetch, got %d requests", got)
+	}
+}
+
+func TestJWTRefreshInterval(t *testing.T) {
+	const kid = "current"
+	oldKey, newKey := mustGenerateRSAKey(t), mustGenerateRSAKey(t)
+	body := mustMarshalRSAJWKS(t, kid, &newKey.PublicKey)
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+	cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &oldKey.PublicKey})
+	clone := cfg.Clone()
+	oldToken := mustSignRS256Token(t, oldKey, kid, "client", "user", testIssuer)
+	newToken := mustSignRS256Token(t, newKey, kid, "client", "user", testIssuer)
+
+	// The provider rotates the key under the same ID. A failed fetch is
+	// shared across clones and leaves the cached key usable.
+	var wg sync.WaitGroup
+	for _, c := range []*Config{&cfg, &clone} {
+		wg.Go(func() {
+			if err := c.Validate(t.Context(), DummyRoleARN, newToken, "", "", map[string]any{}); err == nil {
+				t.Error("accepted the new key before a successful refresh")
+			}
+		})
+	}
+	wg.Wait()
+	if err := cfg.Validate(t.Context(), DummyRoleARN, oldToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("validating with the cached key: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected one refresh attempt, got %d", got)
+	}
+
+	// Advance past the interval without sleeping. All validators have returned.
+	cfg.arnProviderCfgsMap[DummyRoleARN].JWKS.lastRefresh = time.Now().Add(-jwksRefreshInterval)
+	if err := clone.Validate(t.Context(), DummyRoleARN, newToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("refreshing after the interval: %v", err)
+	}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, oldToken, "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenSignatureInvalid) {
+		t.Fatalf("expected the previous key to be rejected, got %v", err)
+	}
+	nextToken := mustSignRS256Token(t, newKey, "next", "client", "user", testIssuer)
+	if err := cfg.Validate(t.Context(), DummyRoleARN, nextToken, "", "", map[string]any{}); !errors.Is(err, jwtgo.ErrTokenUnverifiable) {
+		t.Fatalf("expected an unknown key ID error, got %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected one refresh per interval, got %d requests", got)
+	}
+}
+
+func TestPublicKeySetRefresh(t *testing.T) {
+	key := mustGenerateRSAKey(t)
+	pk := newPublicKeys()
+	pk.replace(DummyRoleARN, map[string]crypto.PublicKey{"current": &key.PublicKey})
+
+	// A valid first key must not become visible if a later key fails to decode.
+	var next JWKS
+	if err := json.Unmarshal(mustMarshalRSAJWKS(t, "next", &key.PublicKey), &next); err != nil {
+		t.Fatal(err)
+	}
+	next.Keys = append(next.Keys, &JWKS{Kty: "RSA"})
+	partial, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"missing keys", `{}`},
+		{"null keys", `{"keys":null}`},
+		{"null entry", `{"keys":[null]}`},
+		{"incomplete key", string(partial)},
+		{"extra document", `{"keys":[]} {}`},
+		{"invalid JSON", `{"keys":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := pk.parseAndReplace(DummyRoleARN, strings.NewReader(tc.body)); err == nil {
+				t.Fatal("expected refresh error")
+			}
+			if pk.get(DummyRoleARN, "current") != &key.PublicKey || pk.get(DummyRoleARN, "next") != nil {
+				t.Fatal("failed refresh changed the cached set")
+			}
+		})
+	}
+
+	if err := pk.parseAndReplace(DummyRoleARN, strings.NewReader(`{"keys":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if pk.get(DummyRoleARN, "current") != nil {
+		t.Fatal("an empty key set should clear the provider's keys")
+	}
+}
+
+func TestJWTIssuer(t *testing.T) {
+	const (
+		kid    = "current"
+		google = "https://accounts.google.com"
+	)
+	key := mustGenerateRSAKey(t)
+	for _, tc := range []struct {
+		name       string
+		discovered string
+		issuer     any
+		wantErr    bool
+	}{
+		{"exact match", testIssuer, testIssuer, false},
+		{"different issuer", testIssuer, "https://idp.example/partner", true},
+		{"different case", testIssuer, "https://idp.example/Staff", true},
+		{"trailing slash", testIssuer, testIssuer + "/", true},
+		{"missing claim", testIssuer, nil, true},
+		{"empty claim", testIssuer, "", true},
+		{"non-string claim", testIssuer, []string{testIssuer}, true},
+		{"missing discovery issuer", "", testIssuer, true},
+		{"both empty", "", "", true},
+		{"Google exact match", google, google, false},
+		{"Google legacy issuer", google, "accounts.google.com", false},
+		{"other provider without scheme", testIssuer, "idp.example/staff", true},
+		{"Google alias for another provider", testIssuer, "accounts.google.com", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				if err := json.NewEncoder(w).Encode(map[string]string{"sub": "user", "iss": tc.discovered, "name": "profile"}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+
+			cfg := newTestOpenIDConfig(t, server.URL, "client", "")
+			cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{kid: &key.PublicKey})
+			provider := cfg.arnProviderCfgsMap[DummyRoleARN]
+			provider.ClaimUserinfo = true
+			provider.DiscoveryDoc = DiscoveryDoc{Issuer: tc.discovered, UserInfoEndpoint: server.URL}
+
+			token := mustSignRS256Token(t, key, kid, provider.ClientID, "user", tc.issuer)
+			// Neither a reused output map nor UserInfo can supply a missing issuer.
+			claims := map[string]any{"iss": tc.discovered}
+			err := cfg.Validate(t.Context(), DummyRoleARN, token, "access-token", "", claims)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "`iss`") {
+					t.Fatalf("expected an issuer error, got %v", err)
+				}
+				if calls.Load() != 0 {
+					t.Error("unexpected UserInfo request before issuer validation")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claims["iss"] != tc.issuer || claims["name"] != "profile" {
+				t.Errorf("expected original issuer and UserInfo name, got %v", claims)
+			}
+		})
+	}
+}
+
+func TestJWTProviderKeyIsolation(t *testing.T) {
+	const kid = "current"
+	claimKey := mustGenerateRSAKey(t)
+	claimServer, claimHits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &claimKey.PublicKey))
+	defer claimServer.Close()
+	roleKey := mustGenerateRSAKey(t)
+	roleServer, roleHits := initCountingJWKSServer(mustMarshalRSAJWKS(t, kid, &roleKey.PublicKey))
+	defer roleServer.Close()
+
+	cfg := newTestOpenIDConfig(t, claimServer.URL, "claim-client", "")
+	roleARN, err := arn.NewIAMRoleARN("test-role", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := &providerCfg{ClientID: "role-client", RolePolicy: "readonly", roleArn: roleARN}
+	provider.DiscoveryDoc.Issuer = "https://idp.example/role"
+	provider.JWKS.URL, err = xnet.ParseHTTPURL(roleServer.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.arnProviderCfgsMap[roleARN] = provider
+	cfg.ProviderCfgs["2"] = provider
+
+	claimToken := mustSignRS256Token(t, claimKey, kid, "claim-client", "claim-user", testIssuer)
+	if err := cfg.Validate(t.Context(), DummyRoleARN, claimToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("refreshing claim provider: %v", err)
+	}
+	if cfg.pubKeys.get(roleARN, kid) != nil {
+		t.Fatal("expected a cache miss before loading the role provider's keys")
+	}
+
+	// The claim provider's refresh interval must not delay the role provider.
+	roleToken := mustSignRS256Token(t, roleKey, kid, provider.ClientID, "role-user", provider.DiscoveryDoc.Issuer)
+	clone := cfg.Clone()
+	if err := clone.Validate(t.Context(), roleARN, roleToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("refreshing role provider: %v", err)
+	}
+	if err := cfg.Validate(t.Context(), DummyRoleARN, claimToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("validating with cached claim provider key: %v", err)
+	}
+	if err := cfg.Validate(t.Context(), roleARN, roleToken, "", "", map[string]any{}); err != nil {
+		t.Fatalf("validating with cached role provider key: %v", err)
+	}
+	if a, b := claimHits.Load(), roleHits.Load(); a != 1 || b != 1 {
+		t.Fatalf("expected one JWKS fetch per provider, got claim=%d role=%d", a, b)
 	}
 }
 
@@ -321,11 +754,12 @@ func TestJWTRetryStillRejectsHMACType(t *testing.T) {
 
 	// Seed the old HMAC material explicitly to prove the retry parser still
 	// rejects HS256 before consulting the keyring.
-	cfg.pubKeys.add(clientID, []byte(secret))
+	cfg.pubKeys.replace(DummyRoleARN, map[string]crypto.PublicKey{clientID: []byte(secret)})
 
 	jwt := &jwtgo.Token{
 		Method: jwtgo.SigningMethodHS256,
 		Claims: jwtgo.StandardClaims{
+			Issuer:    testIssuer,
 			ExpiresAt: time.Now().Add(time.Hour).Unix(),
 			Audience:  clientID,
 		},
@@ -354,6 +788,57 @@ func TestJWTRetryStillRejectsHMACType(t *testing.T) {
 	}
 }
 
+func TestUpdateUserinfoClaims(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		tokenSub, userInfoSub any
+		wantErr               bool
+	}{
+		{"matching subjects", "user", "user", false},
+		{"case differs", "user", "User", true},
+		{"missing ID token subject", nil, "user", true},
+		{"missing UserInfo subject", "user", nil, true},
+		{"empty subjects", "", "", true},
+		{"numeric ID token subject", 42, "42", true},
+		{"numeric UserInfo subject", "42", 42, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				info := map[string]any{"name": "profile name", "locale": "en"}
+				if tc.userInfoSub != nil {
+					info["sub"] = tc.userInfoSub
+				}
+				if err := json.NewEncoder(w).Encode(info); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+
+			cfg := newTestOpenIDConfig(t, server.URL, "client-id", "")
+			provider := cfg.arnProviderCfgsMap[DummyRoleARN]
+			provider.ClaimUserinfo = true
+			provider.DiscoveryDoc.UserInfoEndpoint = server.URL
+
+			claims := map[string]any{"name": "token name"}
+			if tc.tokenSub != nil {
+				claims["sub"] = tc.tokenSub
+			}
+			want := maps.Clone(claims)
+			if !tc.wantErr {
+				want["locale"] = "en"
+			}
+
+			err := cfg.updateUserinfoClaims(t.Context(), DummyRoleARN, "access-token", claims)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("updateUserinfoClaims returned %v, wantErr %v", err, tc.wantErr)
+			}
+			if !maps.Equal(claims, want) {
+				t.Errorf("got claims %v, want %v", claims, want)
+			}
+		})
+	}
+}
+
 func TestJWT(t *testing.T) {
 	const jsonkey = `{"keys":
        [
@@ -365,16 +850,13 @@ func TestJWT(t *testing.T) {
        ]
      }`
 
-	pubKeys := publicKeys{
-		RWMutex: &sync.RWMutex{},
-		pkMap:   map[string]crypto.PublicKey{},
-	}
-	err := pubKeys.parseAndAdd(bytes.NewBuffer([]byte(jsonkey)))
+	pubKeys := newPublicKeys()
+	err := pubKeys.parseAndReplace(DummyRoleARN, strings.NewReader(jsonkey))
 	if err != nil {
 		t.Fatal("Error loading pubkeys:", err)
 	}
-	if len(pubKeys.pkMap) != 1 {
-		t.Fatalf("Expected 1 keys, got %d", len(pubKeys.pkMap))
+	if n := len(pubKeys.byProvider[DummyRoleARN]); n != 1 {
+		t.Fatalf("Expected 1 key, got %d", n)
 	}
 
 	u1, err := xnet.ParseHTTPURL("http://127.0.0.1:8443")
@@ -499,5 +981,15 @@ func TestKeycloakProviderInitialization(t *testing.T) {
 
 	if testConfig.provider == nil {
 		t.Errorf("keycloak provider must be initialized!")
+	}
+}
+
+func TestLookupUserWithoutVendor(t *testing.T) {
+	cfg := newTestOpenIDConfig(t, "https://idp.example/keys", "client", "")
+	for _, role := range []string{DummyRoleARN.String(), ""} {
+		user, err := cfg.LookupUser(role, "member")
+		if err != nil || user.ID != "member" || !user.Enabled {
+			t.Errorf("role %q: got user %+v, err %v, want enabled member", role, user, err)
+		}
 	}
 }

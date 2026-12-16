@@ -18,7 +18,6 @@
 package openid
 
 import (
-	"crypto"
 	"crypto/sha1"
 	"encoding/base64"
 	"errors"
@@ -29,7 +28,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/minio/madmin-go/v3"
@@ -205,13 +203,10 @@ func LookupConfig(s config.Config, transport http.RoundTripper, closeRespFn func
 		Enabled:            false,
 		arnProviderCfgsMap: map[arn.ARN]*providerCfg{},
 		ProviderCfgs:       map[string]*providerCfg{},
-		pubKeys: publicKeys{
-			RWMutex: &sync.RWMutex{},
-			pkMap:   map[string]crypto.PublicKey{},
-		},
-		roleArnPolicyMap: map[arn.ARN]string{},
-		transport:        openIDClientTransport,
-		closeRespFn:      closeRespFn,
+		pubKeys:            newPublicKeys(),
+		roleArnPolicyMap:   map[arn.ARN]string{},
+		transport:          openIDClientTransport,
+		closeRespFn:        closeRespFn,
 	}
 
 	seenClientIDs := set.NewStringSet()
@@ -555,8 +550,7 @@ func (r Config) LookupUser(roleArn, userid string) (provider.User, error) {
 	// Can safely ignore error here as empty or invalid ARNs will not be
 	// mapped.
 	arnVal, _ := arn.Parse(roleArn)
-	pCfg, ok := r.arnProviderCfgsMap[arnVal]
-	if ok {
+	if pCfg := r.arnProviderCfgsMap[arnVal]; pCfg != nil && pCfg.provider != nil {
 		user, err := pCfg.provider.LookupUser(userid)
 		if err != nil && err != provider.ErrAccessTokenExpired {
 			return user, err

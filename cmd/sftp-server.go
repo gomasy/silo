@@ -30,8 +30,8 @@ import (
 
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio/internal/auth"
+	idldap "github.com/minio/minio/internal/config/identity/ldap"
 	"github.com/minio/minio/internal/logger"
-	xldap "github.com/pgsty/silo-pkg/v3/ldap"
 	xsftp "github.com/pgsty/silo-pkg/v3/sftp"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -130,17 +130,31 @@ func sshPubKeyAuth(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, err
 	return authenticateSSHConnection(c, key, nil)
 }
 
+// sshVerifiedPubKeyAuth completes LDAP logins after SSH verifies the signature.
+// Internal certificate logins already have their final permissions.
+func sshVerifiedPubKeyAuth(_ ssh.ConnMetadata, _ ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+	if perms == nil {
+		return nil, nil
+	}
+	login, ok := perms.ExtraData[sftpLDAPLoginKey{}].(sftpLDAPLogin)
+	if !ok {
+		return perms, nil
+	}
+	return login.issueCredentials()
+}
+
 func sshPasswordAuth(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 	return authenticateSSHConnection(c, nil, pass)
 }
 
 func authenticateSSHConnection(c ssh.ConnMetadata, key ssh.PublicKey, pass []byte) (*ssh.Permissions, error) {
+	directory := ftpLoginDirectory{&globalIAMSys.LDAPConfig, c.RemoteAddr}
 	user, found := strings.CutSuffix(c.User(), "=ldap")
 	if found {
-		if !globalIAMSys.LDAPConfig.Enabled() {
+		if !directory.Enabled() {
 			return nil, errSFTPLDAPNotEnabled
 		}
-		return processLDAPAuthentication(key, pass, user)
+		return processLDAPAuthentication(key, pass, user, directory)
 	}
 
 	user, found = strings.CutSuffix(c.User(), "=svc")
@@ -148,8 +162,8 @@ func authenticateSSHConnection(c ssh.ConnMetadata, key ssh.PublicKey, pass []byt
 		goto internalAuth
 	}
 
-	if globalIAMSys.LDAPConfig.Enabled() {
-		perms, _ := processLDAPAuthentication(key, pass, user)
+	if directory.Enabled() {
+		perms, _ := processLDAPAuthentication(key, pass, user, directory)
 		if perms != nil {
 			return perms, nil
 		}
@@ -161,11 +175,13 @@ internalAuth:
 		return nil, errNoSuchUser
 	}
 
+	var certOptions map[string]string
 	if globalSFTPTrustedCAPubkey != nil && pass == nil {
-		err := validateClientKeyIsTrusted(c, key)
+		perms, err := validateClientKeyIsTrusted(c, key)
 		if err != nil {
 			return nil, errAuthentication
 		}
+		certOptions = perms.CriticalOptions
 	} else {
 		// Temporary credentials are not allowed.
 		if ui.Credentials.IsTemp() {
@@ -183,6 +199,10 @@ internalAuth:
 	if ui.Credentials.IsTemp() {
 		copts["SessionToken"] = ui.Credentials.SessionToken
 	}
+	// The SSH server checks source-address on the callback's returned permissions.
+	if addresses, ok := certOptions["source-address"]; ok {
+		copts["source-address"] = addresses
+	}
 
 	return &ssh.Permissions{
 		CriticalOptions: copts,
@@ -190,8 +210,18 @@ internalAuth:
 	}, nil
 }
 
-func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (perms *ssh.Permissions, err error) {
-	var lookupResult *xldap.DNSearchResult
+// sftpLDAPLoginKey identifies a pending LDAP login in ssh.Permissions.ExtraData.
+type sftpLDAPLoginKey struct{}
+
+type sftpLDAPLogin struct {
+	dn     string
+	groups []string
+	claims map[string]any
+	expiry time.Duration
+}
+
+func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string, directory ftpLoginDirectory) (perms *ssh.Permissions, err error) {
+	var lookupResult *idldap.User
 	var targetGroups []string
 
 	if pass == nil && key == nil {
@@ -200,11 +230,11 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 
 	if pass != nil {
 		sa, _, err := globalIAMSys.getServiceAccount(context.Background(), user)
-		if err == nil {
-			if subtle.ConstantTimeCompare([]byte(sa.Credentials.SecretKey), pass) != 1 {
-				return nil, errAuthentication
-			}
+		if err != nil && !errors.Is(err, errNoSuchServiceAccount) {
+			return nil, err
+		}
 
+		if err == nil && subtle.ConstantTimeCompare([]byte(sa.Credentials.SecretKey), pass) == 1 {
 			return &ssh.Permissions{
 				CriticalOptions: map[string]string{
 					"AccessKey": sa.Credentials.AccessKey,
@@ -214,16 +244,13 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 			}, nil
 		}
 
-		if !errors.Is(err, errNoSuchServiceAccount) {
-			return nil, err
-		}
-
-		lookupResult, targetGroups, err = globalIAMSys.LDAPConfig.Bind(user, string(pass))
+		// A service account name alone does not identify the LDAP user.
+		lookupResult, targetGroups, err = directory.Bind(user, string(pass))
 		if err != nil {
 			return nil, err
 		}
 	} else if key != nil {
-		lookupResult, targetGroups, err = globalIAMSys.LDAPConfig.LookupUserDN(user)
+		lookupResult, targetGroups, err = directory.LookupUserDN(user)
 		if err != nil {
 			return nil, err
 		}
@@ -268,27 +295,41 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 		}
 	}
 
-	expiryDur, err := globalIAMSys.LDAPConfig.GetExpiryDuration("")
+	expiryDur, err := directory.GetExpiryDuration("")
 	if err != nil {
 		return nil, err
 	}
 
-	claims[expClaim] = UTCNow().Add(expiryDur).Unix()
-	claims[ldapUserN] = user
+	claims[ldapUserN] = lookupResult.Username
 	claims[ldapUser] = lookupResult.NormDN
+	login := sftpLDAPLogin{
+		dn:     lookupResult.NormDN,
+		groups: targetGroups,
+		claims: claims,
+		expiry: expiryDur,
+	}
+	if key != nil {
+		// A public key can be accepted without being used. Keep the checked
+		// identity with this key until sshVerifiedPubKeyAuth runs.
+		return &ssh.Permissions{ExtraData: map[any]any{sftpLDAPLoginKey{}: login}}, nil
+	}
+	return login.issueCredentials()
+}
 
-	cred, err := auth.GetNewCredentialsWithMetadata(claims, globalActiveCred.SecretKey)
+func (login sftpLDAPLogin) issueCredentials() (*ssh.Permissions, error) {
+	login.claims[expClaim] = UTCNow().Add(login.expiry).Unix()
+	cred, err := auth.GetNewCredentialsWithMetadata(login.claims, globalActiveCred.SecretKey)
 	if err != nil {
 		return nil, err
 	}
 
 	// Set the parent of the temporary access key, this is useful
 	// in obtaining service accounts by this cred.
-	cred.ParentUser = lookupResult.NormDN
+	cred.ParentUser = login.dn
 
 	// Set this value to LDAP groups, LDAP user can be part
 	// of large number of groups
-	cred.Groups = targetGroups
+	cred.Groups = login.groups
 
 	// Set the newly generated credentials, policyName is empty on purpose
 	// LDAP policies are applied automatically using their ldapUser, ldapGroups
@@ -319,20 +360,18 @@ func processLDAPAuthentication(key ssh.PublicKey, pass []byte, user string) (per
 	}, nil
 }
 
-func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (err error) {
+func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (*ssh.Permissions, error) {
 	if globalSFTPTrustedCAPubkey == nil {
-		return errors.New("public key authority validation requested but no ca public key specified.")
+		return nil, errors.New("public key authority validation requested but no ca public key specified.")
 	}
 
 	cert, ok := clientKey.(*ssh.Certificate)
 	if !ok {
-		return errSftpPublicKeyWithoutCert
+		return nil, errSftpPublicKeyWithoutCert
 	}
 
-	// ssh.CheckCert called by ssh.Authenticate accepts certificates
-	// with empty principles list so we block those in here.
 	if len(cert.ValidPrincipals) == 0 {
-		return errSftpCertWithoutPrincipals
+		return nil, errSftpCertWithoutPrincipals
 	}
 
 	// Verify that certificate provided by user is issued by trusted CA,
@@ -343,8 +382,7 @@ func validateClientKeyIsTrusted(c ssh.ConnMetadata, clientKey ssh.PublicKey) (er
 		return subtle.ConstantTimeCompare(globalSFTPTrustedCAPubkey.Marshal(), k.Marshal()) == 1
 	}
 
-	_, err = checker.Authenticate(c, clientKey)
-	return err
+	return checker.Authenticate(c, clientKey)
 }
 
 type sftpLogger struct{}
@@ -363,6 +401,25 @@ func (s *sftpLogger) Error(tag xsftp.LogType, err error) {
 		sftpLogOnceIf(context.Background(), err, "key-exchange-sftp")
 	default:
 		sftpLogOnceIf(context.Background(), err, "unknown-error-sftp")
+	}
+}
+
+// sftpAcceptRetry returns a BeforeHandle hook for one listener. Listen calls
+// it serially and retries Accept when the hook returns false.
+func sftpAcceptRetry(log xsftp.Logger) func(net.Conn, error) bool {
+	const initialDelay = 5 * time.Millisecond
+	delay := initialDelay
+	return func(_ net.Conn, err error) bool {
+		// Match net/http's retry policy for temporary listener errors.
+		if ne, ok := errors.AsType[net.Error](err); !ok || !ne.Temporary() {
+			delay = initialDelay
+			return true
+		}
+
+		log.Error(xsftp.AcceptNetworkError, fmt.Errorf("error accepting connections: %w", err))
+		time.Sleep(delay)
+		delay = min(2*delay, time.Second)
+		return false
 	}
 }
 
@@ -480,8 +537,9 @@ func startSFTPServer(args []string) {
 			Ciphers:      allowCiphers,
 			MACs:         allowMACs,
 		},
-		PublicKeyAuthAlgorithms: allowPubKeys,
-		PublicKeyCallback:       sshPubKeyAuth,
+		PublicKeyAuthAlgorithms:   allowPubKeys,
+		PublicKeyCallback:         sshPubKeyAuth,
+		VerifiedPublicKeyCallback: sshVerifiedPubKeyAuth,
 	}
 
 	if !disablePassAuth {
@@ -503,12 +561,14 @@ func startSFTPServer(args []string) {
 		server.Serve()
 	}
 
+	sftpLog := new(sftpLogger)
 	sftpServer, err := xsftp.NewServer(&xsftp.Options{
 		PublicIP: publicIP,
 		Port:     port,
 		// OpensSSH default handshake timeout is 2 minutes.
 		SSHHandshakeDeadline: 2 * time.Minute,
-		Logger:               new(sftpLogger),
+		Logger:               sftpLog,
+		BeforeHandle:         sftpAcceptRetry(sftpLog),
 		SSHConfig:            sshConfig,
 		HandleSFTPSession:    handleSFTPSession,
 	})

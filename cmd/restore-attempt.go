@@ -115,12 +115,13 @@ func (a *restoreAttempt) ownsGeneration(gen restoreGeneration, bucket, object st
 // ongoing is always populated (whether split or unanimous) with the attempt IDs
 // whose ongoing marker is held by the generation's drives.
 type restoreGeneration struct {
-	fi      FileInfo
-	drives  []FileInfo
-	disks   []StorageAPI
-	split   bool
-	ongoing map[string]bool
-	revs    []*revisionKey
+	keepParts bool // a different directory or a second version owns cached shards
+	fi        FileInfo
+	drives    []FileInfo
+	disks     []StorageAPI
+	split     bool
+	ongoing   map[string]bool
+	revs      []*revisionKey
 }
 
 var restoreFieldKeys = []string{xhttp.AmzRestore, xhttp.AmzRestoreExpiryDays, xhttp.AmzRestoreRequestDate, restoreAttemptKey}
@@ -317,6 +318,9 @@ func (er erasureObjects) readRestoreGeneration(ctx context.Context, bucket, obje
 		if !gen.fi.IsValid() {
 			gen.fi = fi
 		}
+		if fi.DataDir != gen.fi.DataDir || (len(d.xl.versions) > 1 && d.xl.SharedDataDirCountStr(versionID, fi.DataDir) > 0) {
+			gen.keepParts = true
+		}
 	}
 	if !gen.fi.IsValid() && !gen.fi.Deleted {
 		return restoreGeneration{}, errErasureReadQuorum
@@ -469,7 +473,9 @@ func (z *erasureServerPools) restoreRequest(ctx context.Context, bucket, object 
 		attempt = nil
 		meta[xhttp.AmzRestoreExpiryDays] = strconv.Itoa(rreq.Days)
 		meta[xhttp.AmzRestoreRequestDate] = date
-		if !oi.RestoreOngoing && !oi.RestoreExpires.IsZero() {
+		// An expired copy is remote even while its old deadline is still
+		// recorded. Only renew a copy that reads would serve locally.
+		if !oi.RestoreOngoing && !oi.IsRemote() {
 			meta[xhttp.AmzRestore] = completedRestoreObj(opts.Transition.RestoreExpiry).String()
 			delete(meta, restoreAttemptKey)
 			return nil
