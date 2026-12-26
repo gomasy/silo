@@ -1,5 +1,70 @@
 # Changelog
 
+## RELEASE.2026-12-26T00-00-00Z
+
+Package version `20261226000000.0.0`. Changes since [SILO 20261216](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-16T00-00-00Z).
+This maintenance release fixes missed bucket notifications, accidental bucket
+deletion by unsupported S3 requests, and OpenID startup failures.
+
+### Before upgrading
+
+- Install the same verified binary on all nodes and restart them together.
+  A single upgraded node can wait for peers with matching binaries.
+- When upgrading from a release before 20261216, follow the
+  [20261216 upgrade checklist](https://silo.pgsty.com/release/silo/20261216/#upgrade)
+  first. This release changes no storage formats or settings.
+- During asynchronous startup, retry `503 XMinioServerNotInitialized` on
+  requests that emit events or manage notification rules. With
+  `MINIO_SYNC_BOOT=on`, queued requests check notification readiness after
+  startup completes.
+
+### Bucket notifications
+
+- Reading a bucket's notification configuration during startup no longer
+  removes its cached rules.
+  ([#432](https://github.com/pgsty/silo/issues/432), [#435](https://github.com/pgsty/silo/pull/435))
+- Restore a bucket's notification rules when its metadata becomes readable
+  after a failed read at startup. If the rules remain unreadable, affected
+  requests fail before changing data. Other buckets stay available.
+  A bucket deleted during the scan can be recreated under the same name.
+  ([#434](https://github.com/pgsty/silo/issues/434), [#443](https://github.com/pgsty/silo/pull/443))
+- Imported bucket metadata activates its notification rules immediately.
+
+### Object listings
+
+- Skip unnecessary metadata reads when listing common prefixes in versioned
+  buckets. Prefixes containing only delete markers stay hidden. The embedded
+  Object Browser now allows up to 120 seconds per page on slow storage.
+  ([#444](https://github.com/pgsty/silo/issues/444), [#446](https://github.com/pgsty/silo/pull/446), [Console #109](https://github.com/pgsty/silo-console/pull/109))
+
+### S3 API
+
+- Return `501 NotImplemented` for unsupported bucket subresources such as
+  `?inventory`, `?metrics`, `?analytics` and `?publicAccessBlock`. A DELETE
+  with one of them could previously delete an empty bucket, and a PUT could
+  create one.
+  ([#438](https://github.com/pgsty/silo/issues/438), [#439](https://github.com/pgsty/silo/issues/439), [#440](https://github.com/pgsty/silo/pull/440))
+
+### Identity
+
+- Ignore OpenID signing keys with an unsupported type or curve, such as
+  ML-DSA. One such key stopped IAM from initializing and blocked key rotation
+  on a running server. A set without any supported key is still rejected.
+  ([#441](https://github.com/pgsty/silo/issues/441), [#442](https://github.com/pgsty/silo/pull/442))
+- Report an access key expiry outside the allowed range as a bad request.
+  ([#436](https://github.com/pgsty/silo/pull/436))
+
+### Build and deployment
+
+- Embed [Console v2.8.7](https://github.com/pgsty/silo-console/commit/2ed884b4884628f5a26b3fd5a15feefbbd9dc421).
+  The Console now returns HTTP 400 for invalid access key expiry times,
+  adds Korean translations and removes the nested scrollbar in object previews.
+- Select silo-pkg v3.17.6 and refresh Go dependencies, including the S3 SDK.
+  Keep Go 1.27.5 and mcli 20261216000000.
+  ([#447](https://github.com/pgsty/silo/pull/447))
+- Helm chart 7.3.6 selects Server `RELEASE.2026-12-26T00-00-00Z` and mcli
+  `RELEASE.2026-12-16T00-00-00Z`.
+
 ## RELEASE.2026-12-16T00-00-00Z
 
 Package version `20261216000000.0.0`. Changes since [SILO 20261207](https://github.com/pgsty/silo/releases/tag/RELEASE.2026-12-07T07-00-00Z).
