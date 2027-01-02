@@ -252,17 +252,6 @@ func objectPartIndex(parts []ObjectPartInfo, partNumber int) int {
 	return -1
 }
 
-// objectPartIndexNums returns the index of the specified part number.
-// Returns -1 if the part cannot be found.
-func objectPartIndexNums(parts []int, partNumber int) int {
-	for i, part := range parts {
-		if part != 0 && partNumber == part {
-			return i
-		}
-	}
-	return -1
-}
-
 // AddObjectPart - add a new object part in order.
 func (fi *FileInfo) AddObjectPart(partNumber int, partETag string, partSize, actualSize int64, modTime time.Time, idx []byte, checksums map[string]string) {
 	partInfo := ObjectPartInfo{
@@ -578,8 +567,9 @@ func listObjectParities(partsMetadata []FileInfo, errs []error) (parities []int)
 // readQuorum is the min required disks to read data.
 // writeQuorum is the min required disks to write data.
 func objectQuorumFromMeta(ctx context.Context, partsMetaData []FileInfo, errs []error, defaultParityCount int) (objectReadQuorum, objectWriteQuorum int, err error) {
-	// There should be at least half correct entries, if not return failure
-	expectedRQuorum := len(partsMetaData) / 2
+	// Even at maximum parity, a read needs ceil(N/2) drives. On odd
+	// sets, floor(N/2) NotFound replies can miss a committed majority.
+	expectedRQuorum := (len(partsMetaData) + 1) / 2
 	if defaultParityCount == 0 {
 		// if parity count is '0', we expected all entries to be present.
 		expectedRQuorum = len(partsMetaData)

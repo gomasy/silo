@@ -117,12 +117,13 @@ func hasNestedValues(values []any) bool {
 // JSON values
 type Decoder struct {
 	*scanner
-	emitDepth     int
-	maxDepth      int
-	maxValues     int
-	emitKV        bool
-	emitRecursive bool
-	objectAsKVS   bool
+	emitDepth         int
+	maxDepth          int
+	maxValues         int
+	emitKV            bool
+	emitRecursive     bool
+	objectAsKVS       bool
+	preserveLargeInts bool
 
 	depth      int
 	valueCount int
@@ -158,6 +159,13 @@ func NewDecoder(r io.Reader, emitDepth int) *Decoder {
 // order please use this option.
 func (d *Decoder) ObjectAsKVS() *Decoder {
 	d.objectAsKVS = true
+	return d
+}
+
+// PreserveLargeInts decodes signed integer tokens of magnitude at least
+// 2^53 as int64 when possible. Other numbers retain the default float64 type.
+func (d *Decoder) PreserveLargeInts() *Decoder {
+	d.preserveLargeInts = true
 	return d
 }
 
@@ -222,7 +230,7 @@ func (d *Decoder) decode() {
 		recent = make([]int, cap(d.metaCh)+1)
 	}
 	d.skipSpaces()
-	for d.remaining() > 0 {
+	for !d.eof {
 		before := d.valueCount
 		_, err := d.emitAny()
 		if err != nil {
@@ -237,16 +245,20 @@ func (d *Decoder) decode() {
 		}
 		d.skipSpaces()
 	}
+	// skipSpaces may reach a read failure immediately after a complete value.
+	if d.err == nil && d.eof && d.readerErr != nil {
+		d.err = d.mkError(ErrUnexpectedEOF)
+	}
 }
 
 func (d *Decoder) emitAny() (any, error) {
-	if d.pos >= atomic.LoadInt64(&d.end) {
+	if d.eof {
 		return nil, d.mkError(ErrUnexpectedEOF)
 	}
 	offset := d.pos - 1
 	i, t, err := d.any()
-	// Never publish a partial record when the value limit stops decoding.
-	if d.willEmit() && err != ErrMaxValues {
+	// A partial record could satisfy LIMIT and hide the decoding error.
+	if err == nil && d.willEmit() {
 		d.metaCh <- &MetaValue{
 			Offset:    int(offset),
 			Length:    int(d.pos - offset),
@@ -283,17 +295,17 @@ func (d *Decoder) any() (any, ValueType, error) {
 		i, err := d.string()
 		return i, String, err
 	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		i, err := d.number()
+		i, err := d.number(false)
 		return i, Number, err
 	case '-':
 		if c = d.next(); c < '0' || c > '9' {
 			return nil, Unknown, d.mkError(ErrSyntax, "in negative numeric literal")
 		}
-		n, err := d.number()
+		n, err := d.number(true)
 		if err != nil {
 			return nil, Unknown, err
 		}
-		return -n, Number, nil
+		return n, Number, nil
 	case 'f':
 		if d.remaining() < 4 {
 			return nil, Unknown, d.mkError(ErrUnexpectedEOF)
@@ -435,7 +447,7 @@ func (d *Decoder) u4() rune {
 }
 
 // number called by `any` after reading number between 0 to 9
-func (d *Decoder) number() (float64, error) {
+func (d *Decoder) number(negative bool) (any, error) {
 	d.scratch.reset()
 
 	var (
@@ -468,9 +480,6 @@ func (d *Decoder) number() (float64, error) {
 		d.scratch.add(c)
 
 		for {
-			if d.remaining() == 0 {
-				return 0, d.mkError(ErrUnexpectedEOF)
-			}
 			if c = d.next(); c < '0' || c > '9' {
 				break
 			}
@@ -489,11 +498,15 @@ func (d *Decoder) number() (float64, error) {
 			if c = d.next(); c < '0' || c > '9' {
 				return 0, d.mkError(ErrSyntax, "in exponent of numeric literal")
 			}
-			d.scratch.add(c)
 		}
 		for ; c >= '0' && c <= '9'; c = d.next() {
 			d.scratch.add(c)
 		}
+	}
+
+	// A failed read can leave a valid prefix of a longer number.
+	if d.eof && d.readerErr != nil {
+		return 0, d.mkError(ErrUnexpectedEOF)
 	}
 
 	if isFloat {
@@ -505,9 +518,21 @@ func (d *Decoder) number() (float64, error) {
 		if n, err = strconv.ParseFloat(sn, 64); err != nil {
 			return 0, err
 		}
+	} else if d.preserveLargeInts && n >= 1<<53 && len(d.scratch.bytes()) <= 19 {
+		digits := string(d.scratch.bytes())
+		if negative {
+			digits = "-" + digits
+		}
+		if i, err := strconv.ParseInt(digits, 10, 64); err == nil {
+			d.back()
+			return i, nil
+		}
 	}
 
 	d.back()
+	if negative {
+		n = -n
+	}
 	return n, nil
 }
 
@@ -733,7 +758,7 @@ out:
 
 // returns the next char after white spaces
 func (d *Decoder) skipSpaces() byte {
-	for d.pos < atomic.LoadInt64(&d.end) {
+	for !d.eof {
 		switch c := d.next(); c {
 		case '\n':
 			d.lineStart = d.pos
@@ -756,6 +781,9 @@ func (d *Decoder) mkError(err DecoderError, context ...string) error {
 	err.atChar = d.cur()
 	err.pos[0] = d.lineNo + 1
 	err.pos[1] = int(d.pos - d.lineStart)
-	err.readerErr = d.readerErr
+	// The prefetch goroutine publishes readerErr before setting end.
+	if atomic.LoadInt64(&d.end) != maxInt {
+		err.readerErr = d.readerErr
+	}
 	return err
 }

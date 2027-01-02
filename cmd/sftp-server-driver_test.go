@@ -209,8 +209,8 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			}
 			name := bucket + "/中文-café-65537"
 			original := read(client, name)
-			// Include list permission because Client.Remove also tries Rmdir;
-			// both requests must observe the denied delete, not a failed listing.
+			// Client.Remove retries Rmdir after a failed file deletion.
+			// Give the first reader permission to list the directory.
 			readonly := connect("consolereadonly")
 			if !bytes.Equal(read(readonly, name), original) {
 				t.Fatal("readonly download changed content")
@@ -232,10 +232,17 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			if !bytes.Equal(read(client, name), original) {
 				t.Fatal("denied operation modified content")
 			}
-			// Remove retries Rmdir, which can mask a listing error for a user
-			// without ListBucket. Check the stored object even if it returns nil.
+			// Without ListBucket, both Stat and the Rmdir fallback must report listing errors.
 			withoutList := connect("readonly")
-			withoutList.Remove(name)
+			if info, err := withoutList.Stat(name); err != nil || info.IsDir() {
+				t.Errorf("stat exact object without listing permission: info=%v, err=%v", info, err)
+			}
+			if _, err := withoutList.Stat(name + ".missing"); err == nil || errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat without listing permission hid the listing error: %v", err)
+			}
+			if err := withoutList.Remove(name); err == nil {
+				t.Fatal("readonly delete without listing permission reported success")
+			}
 			if !bytes.Equal(read(client, name), original) {
 				t.Fatal("readonly user without listing permission deleted content")
 			}
@@ -257,6 +264,42 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 			if err := client.Mkdir(dir); err != nil {
 				t.Fatal(err)
 			}
+			checkDir := func(name string, want int) {
+				t.Helper()
+				if info, err := client.Stat(name); err != nil || !info.IsDir() {
+					t.Fatalf("stat directory %s: info=%v, err=%v", name, info, err)
+				}
+				if entries, err := client.ReadDir(name); err != nil || len(entries) != want {
+					t.Fatalf("list %s: %d entries, want %d, err=%v", name, len(entries), want, err)
+				}
+			}
+			checkDir(dir, 0) // Only the directory marker exists.
+			upload := func(name string) {
+				t.Helper()
+				f, err := client.Create(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Write([]byte(name)); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			upload(dir + "/nested/sub/file")
+			checkDir(dir+"/nested", 1) // Implicit directory, no marker.
+			// The object "folder" can coexist with "folder/" and its children.
+			siblings := []string{dir, dir + ".txt", dir + "-other/file"}
+			for _, sibling := range siblings {
+				upload(sibling)
+			}
+			if info, err := client.Stat(dir); err != nil || info.IsDir() || info.Size() != int64(len(dir)) {
+				t.Fatalf("stat object with same-named directory: info=%v, err=%v", info, err)
+			}
+			if _, err := client.Stat(dir + "-oth"); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat partial prefix: got %v, want not found", err)
+			}
 			if err := readonly.RemoveDirectory(dir); err == nil {
 				t.Fatal("readonly directory removal succeeded")
 			}
@@ -264,13 +307,51 @@ func TestSFTPRequestServerObjectOperations(t *testing.T) {
 				t.Fatal(err)
 			}
 			entries, err = client.ReadDir(bucket)
+			if err != nil || len(entries) != len(siblings) {
+				t.Fatalf("list after directory removal: %d entries, want %d, err=%v", len(entries), len(siblings), err)
+			}
+			if err := client.RemoveDirectory(dir); err == nil {
+				t.Fatal("directory removal succeeded with only the same-named file left")
+			}
+			for _, sibling := range siblings {
+				if got := read(client, sibling); string(got) != sibling {
+					t.Fatalf("directory removal changed %s: %q", sibling, got)
+				}
+				if err := client.Remove(sibling); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := client.RemoveDirectory(dir); err != nil {
+				t.Fatalf("directory removal is not repeatable: %v", err)
+			}
+			entries, err = client.ReadDir(bucket)
 			if err != nil || len(entries) != 0 {
 				t.Fatalf("list after deletion: %d entries, err=%v", len(entries), err)
 			}
-			// SILO exposes a missing object as a directory for stat-then-list
-			// clients. Keep that existing virtual-directory behavior.
-			if info, err := client.Stat(name); err != nil || !info.IsDir() {
-				t.Fatalf("stat virtual directory: info=%v, err=%v", info, err)
+			if _, err := client.Stat(name); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat deleted object: got %v, want not found", err)
+			}
+			// OpenSSH put appends the local basename only for directory targets.
+			target := bucket + "/new.txt"
+			dest := target
+			if info, err := client.Stat(target); err == nil && info.IsDir() {
+				dest += "/a.txt"
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stat new target: info=%v, err=%v", info, err)
+			}
+			upload(dest)
+			entries, err = client.ReadDir(bucket)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("list after upload to %s: %d entries, want 1, err=%v", dest, len(entries), err)
+			}
+			if entry := entries[0]; entry.IsDir() || entry.Name() != "new.txt" {
+				t.Fatalf("upload to %s created %q (dir=%t), want file new.txt", dest, entry.Name(), entry.IsDir())
+			}
+			if got := read(client, target); string(got) != target {
+				t.Fatalf("upload to %s: got %q", target, got)
+			}
+			if err := client.Remove(target); err != nil {
+				t.Fatal(err)
 			}
 			if err := client.RemoveDirectory(bucket); err != nil {
 				t.Fatal(err)

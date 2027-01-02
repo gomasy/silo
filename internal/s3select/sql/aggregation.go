@@ -20,6 +20,8 @@ package sql
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 )
 
 // Aggregation Function name constants
@@ -40,11 +42,49 @@ var (
 
 type aggVal struct {
 	runningSum             *Value
+	intSum                 intSum
 	runningCount           int64
 	runningMax, runningMin *Value
 
 	// Stores if at least one record has been seen
 	seen bool
+}
+
+// A signed 128-bit sum can hold every prefix of an int64 row count of
+// int64 values, even when only the final total fits back into int64.
+type intSum struct {
+	hi, lo  uint64
+	inexact bool
+}
+
+func (s *intSum) add(v *Value) {
+	if s.inexact {
+		return
+	}
+	i, ok := v.ToInt()
+	if !ok {
+		f, _ := v.ToFloat()
+		if f != math.Trunc(f) || math.Abs(f) >= 1<<53 {
+			s.inexact = true
+			return
+		}
+		i = int64(f)
+	}
+	var carry uint64
+	s.lo, carry = bits.Add64(s.lo, uint64(i), 0)
+	s.hi, _ = bits.Add64(s.hi, uint64(i>>63), carry)
+}
+
+func (s *intSum) total() (*Value, bool) {
+	i := int64(s.lo)
+	// The upper word must be the sign extension of the lower word.
+	if s.inexact || s.hi != uint64(i>>63) {
+		return nil, false
+	}
+	if isSafeInteger(i) {
+		return FromFloat(float64(i)), true
+	}
+	return &Value{value: i, floating: true}, true
 }
 
 func newAggVal(fn FuncName) *aggVal {
@@ -90,7 +130,7 @@ func (e *FuncExpr) evalAggregationNode(r Record, tableAlias string) error {
 		}
 	}
 
-	if val.IsNull() {
+	if val.IsNull() || val.IsMissing() {
 		// E.g. the column or field does not exist in the
 		// record - in all such cases the aggregation is not
 		// updated.
@@ -133,6 +173,9 @@ func (e *FuncExpr) evalAggregationNode(r Record, tableAlias string) error {
 		f, ok := argVal.ToFloat()
 		if !ok {
 			return fmt.Errorf("Could not convert value %v (%s) to a number", argVal.value, argVal.GetTypeString())
+		}
+		if funcName == aggFnSum {
+			e.aggregate.intSum.add(argVal)
 		}
 		argVal.setFloat(f)
 		err = e.aggregate.runningSum.arithOp(opPlus, argVal)
@@ -220,7 +263,10 @@ func (e *ConditionOperand) aggregateRow(r Record, tableAlias string) error {
 		if err != nil {
 			return err
 		}
-		return e.ConditionRHS.Like.EscapeChar.aggregateRow(r, tableAlias)
+		if e.ConditionRHS.Like.EscapeChar != nil {
+			return e.ConditionRHS.Like.EscapeChar.aggregateRow(r, tableAlias)
+		}
+		return nil
 	default:
 		return errInvalidASTNode
 	}
@@ -277,10 +323,46 @@ func (e *FuncExpr) aggregateRow(r Record, tableAlias string) error {
 	switch e.getFunctionName() {
 	case aggFnAvg, aggFnSum, aggFnMax, aggFnMin, aggFnCount:
 		return e.evalAggregationNode(r, tableAlias)
+	case sqlFnCast:
+		return e.Cast.Expr.aggregateRow(r, tableAlias)
+	case sqlFnExtract:
+		return e.Extract.From.aggregateRow(r, tableAlias)
+	case sqlFnDateAdd:
+		if err := e.DateAdd.Quantity.aggregateRow(r, tableAlias); err != nil {
+			return err
+		}
+		return e.DateAdd.Timestamp.aggregateRow(r, tableAlias)
+	case sqlFnDateDiff:
+		if err := e.DateDiff.Timestamp1.aggregateRow(r, tableAlias); err != nil {
+			return err
+		}
+		return e.DateDiff.Timestamp2.aggregateRow(r, tableAlias)
+	case sqlFnTrim:
+		if e.Trim.TrimChars != nil {
+			if err := e.Trim.TrimChars.aggregateRow(r, tableAlias); err != nil {
+				return err
+			}
+		}
+		return e.Trim.TrimFrom.aggregateRow(r, tableAlias)
+	case sqlFnSubstring:
+		sub := e.Substring
+		if err := sub.Expr.aggregateRow(r, tableAlias); err != nil {
+			return err
+		}
+		for _, arg := range []*Operand{sub.From, sub.For, sub.Arg2, sub.Arg3} {
+			if arg == nil {
+				continue
+			}
+			if err := arg.aggregateRow(r, tableAlias); err != nil {
+				return err
+			}
+		}
 	default:
-		// TODO: traverse arguments and call aggregateRow on
-		// them if they could be an ancestor of an
-		// aggregation.
+		for _, arg := range e.SFunc.ArgsList {
+			if err := arg.aggregateRow(r, tableAlias); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -319,6 +401,9 @@ func (e *FuncExpr) getAggregate() (*Value, error) {
 	case aggFnSum:
 		// TODO: check if returning 0 when no rows were seen
 		// by SUM is expected behavior.
+		if sum, ok := e.aggregate.intSum.total(); ok {
+			return sum, nil
+		}
 		return e.aggregate.runningSum, nil
 
 	default:

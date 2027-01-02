@@ -751,7 +751,8 @@ func (api objectAPIHandlers) getObjectAttributesHandler(ctx context.Context, obj
 	}
 
 	if _, ok := opts.ObjectAttributes[xhttp.ObjectSize]; ok {
-		OA.ObjectSize, _ = objInfo.GetActualSize()
+		size, _ := objInfo.GetActualSize()
+		OA.ObjectSize = &size
 	}
 
 	if _, ok := opts.ObjectAttributes[xhttp.StorageClass]; ok {
@@ -2126,6 +2127,9 @@ func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Re
 	if err != nil {
 		writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL)
 		return
+	}
+	if !srcInfo.Expires.IsZero() && !isDirectiveReplace(r.Header.Get(xhttp.AmzMetadataDirective)) {
+		srcInfo.UserDefined["expires"] = srcInfo.ExpiresStr()
 	}
 
 	objTags := srcInfo.UserTags

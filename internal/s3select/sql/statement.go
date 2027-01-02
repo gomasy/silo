@@ -20,6 +20,7 @@ package sql
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/minio/minio/internal/s3select/jstream"
@@ -144,14 +145,10 @@ func parseLimit(v *LitValue) (int64, error) {
 	switch {
 	case v == nil:
 		return -1, nil
-	case v.Int == nil:
+	case v.Int == nil || v.Int.magnitude > math.MaxInt64:
 		return -1, errBadLimitSpecified
 	default:
-		r := int64(*v.Int)
-		if r < 0 {
-			return -1, errBadLimitSpecified
-		}
-		return r, nil
+		return int64(v.Int.magnitude), nil
 	}
 }
 
@@ -284,6 +281,9 @@ func (e *SelectStatement) isPassingWhereClause(input Record) (bool, error) {
 		return false, err
 	}
 
+	if value.isUnknown() {
+		return false, nil
+	}
 	b, ok := value.ToBool()
 	if !ok {
 		err = fmt.Errorf("WHERE expression did not return bool")

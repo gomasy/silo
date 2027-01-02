@@ -19,7 +19,9 @@ package sql
 
 import (
 	"errors"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -31,114 +33,119 @@ var (
 const (
 	percent    rune = '%'
 	underscore rune = '_'
-	runeZero   rune = 0
+
+	// Keep wildcards and the absence of ESCAPE distinct from all literals, including NUL.
+	likeAny      rune = -1
+	likeOne      rune = -2
+	likeNoEscape rune = -3
 )
 
-func evalSQLLike(text, pattern string, escape rune) (match bool, err error) {
-	s := []rune{}
-	prev := runeZero
-	hasLeadingPercent := false
-	patLen := len([]rune(pattern))
-	for i, r := range pattern {
-		if i > 0 && prev == escape {
-			switch r {
-			case percent, escape, underscore:
-				s = append(s, r)
-				prev = r
-				if r == escape {
-					prev = runeZero
-				}
-			default:
+func evalSQLLike(text, pattern string, escape rune) (bool, error) {
+	// Validate escapes and compact the pattern in place before matching.
+	runes := []rune(pattern)
+	tokens := runes[:0]
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch r {
+		case escape:
+			i++
+			if i == len(runes) || (runes[i] != percent && runes[i] != underscore && runes[i] != escape) {
 				return false, errMalformedEscapeSequence
 			}
+			r = runes[i]
+		case percent:
+			r = likeAny
+		case underscore:
+			r = likeOne
+		}
+		tokens = append(tokens, r)
+	}
+
+	// Each % lets the next chunk start anywhere. Its earliest complete
+	// match leaves the most text for subsequent chunks.
+	start := 0
+	for i, token := range tokens {
+		if token != likeAny {
 			continue
 		}
-
-		prev = r
-
 		var ok bool
-		switch r {
-		case percent:
-			if len(s) == 0 {
-				hasLeadingPercent = true
-				continue
-			}
+		text, ok = matchLikeChunk(text, tokens[start:i], start > 0)
+		if !ok {
+			return false, nil
+		}
+		start = i + 1
+	}
 
-			text, ok = matcher(text, string(s), hasLeadingPercent)
-			if !ok {
-				return false, nil
-			}
-			hasLeadingPercent = true
-			s = []rune{}
+	// The last chunk must end at the end of the text. Match it just once.
+	for i := len(tokens) - 1; i >= start; i-- {
+		r, size := utf8.DecodeLastRuneInString(text)
+		if size == 0 || (tokens[i] != likeOne && tokens[i] != r) {
+			return false, nil
+		}
+		text = text[:len(text)-size]
+	}
+	return start > 0 || text == "", nil
+}
 
-			if i == patLen-1 {
-				// Last pattern character is a %, so
-				// we are done.
-				return true, nil
+func matchLikeChunk(text string, chunk []rune, search bool) (string, bool) {
+	// Use the literal prefix to find candidate positions in long fields.
+	n := slices.Index(chunk, likeOne)
+	// %_ is equivalent to _%. Consume leading wildcards once so we can
+	// search for the following literal. Keep RuneError on the decoder
+	// path since it can also match an invalid UTF-8 byte.
+	if search && n == 0 && !slices.Contains(chunk, utf8.RuneError) {
+		for len(chunk) > 0 && chunk[0] == likeOne {
+			_, size := utf8.DecodeRuneInString(text)
+			if size == 0 {
+				return "", false
 			}
+			text, chunk = text[size:], chunk[1:]
+		}
+		n = slices.Index(chunk, likeOne)
+	}
+	if n < 0 {
+		n = len(chunk)
+	}
+	prefix := string(chunk[:n])
+	chunk = chunk[n:]
 
-		case underscore:
-			if len(s) == 0 {
-				text, ok = dropRune(text)
-				if !ok {
-					return false, nil
+retry:
+	for {
+		if search {
+			pos := strings.Index(text, prefix)
+			if pos < 0 {
+				return "", false
+			}
+			text = text[pos:]
+		} else if !strings.HasPrefix(text, prefix) {
+			return "", false
+		}
+		rest := text[len(prefix):]
+		for _, token := range chunk {
+			r, size := utf8.DecodeRuneInString(rest)
+			if size == 0 {
+				return "", false
+			}
+			if token != likeOne && token != r {
+				if !search {
+					return "", false
 				}
-				continue
+				// This literal has a fixed rune offset in the chunk.
+				// Shift the start by the distance to its next occurrence.
+				next := strings.IndexRune(rest, token)
+				if next < 0 {
+					return "", false
+				}
+				for range rest[:next] {
+					_, size = utf8.DecodeRuneInString(text)
+					text = text[size:]
+				}
+				continue retry
 			}
-
-			text, ok = matcher(text, string(s), hasLeadingPercent)
-			if !ok {
-				return false, nil
-			}
-			hasLeadingPercent = false
-
-			text, ok = dropRune(text)
-			if !ok {
-				return false, nil
-			}
-			s = []rune{}
-
-		case escape:
-			if i == patLen-1 {
-				return false, errMalformedEscapeSequence
-			}
-			// Otherwise do nothing.
-
-		default:
-			s = append(s, r)
+			rest = rest[size:]
 		}
+		return rest, true
 	}
-	if hasLeadingPercent {
-		return strings.HasSuffix(text, string(s)), nil
-	}
-	return string(s) == text, nil
-}
-
-// matcher - Finds `pat` in `text`, and returns the part remainder of
-// `text`, after the match. If leadingPercent is false, `pat` must be
-// the prefix of `text`, otherwise it must be a substring.
-func matcher(text, pat string, leadingPercent bool) (res string, match bool) {
-	if !leadingPercent {
-		res = strings.TrimPrefix(text, pat)
-		if len(text) == len(res) {
-			return "", false
-		}
-	} else {
-		parts := strings.SplitN(text, pat, 2)
-		if len(parts) == 1 {
-			return "", false
-		}
-		res = parts[1]
-	}
-	return res, true
-}
-
-func dropRune(text string) (res string, ok bool) {
-	r := []rune(text)
-	if len(r) == 0 {
-		return "", false
-	}
-	return string(r[1:]), true
 }
 
 func evalSQLSubstring(s string, startIdx, length int) (res string, err error) {
